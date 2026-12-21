@@ -1,7 +1,7 @@
 /**
  * Super Admin access control for Admin Share Folder.
- * Defaults to ["lemon", "lemonclf"] (matching lemons-ai-agent b1.0.0-dev).
- * Optionally override via SHARE_SUPER_ADMINS="lemon,lemonclf,alice" in .env.local.
+ * Defaults to ["admin"].
+ * Optionally override via SHARE_SUPER_ADMINS="admin,alice" in .env.local.
  */
 
 function parseSuperAdmins(): Set<string> {
@@ -14,7 +14,7 @@ function parseSuperAdmins(): Set<string> {
         .filter(Boolean)
     );
   }
-  return new Set(["lemon", "lemonclf"]);
+  return new Set(["admin"]);
 }
 
 export const SUPER_ADMIN_USERNAMES = parseSuperAdmins();
