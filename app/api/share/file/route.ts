@@ -14,8 +14,8 @@ import {
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-/** Cap open-ended Range requests (e.g. bytes=0-) to 4MB so huge MP4s stream & seek fast over Cloudflare Tunnel / mobile Safari */
-const OPEN_RANGE_CHUNK_BYTES = 4 * 1024 * 1024;
+/** Cap open-ended Range requests (e.g. bytes=0-) to 8MB so high-bitrate MP4s stream smoothly with fewer Cloudflare Tunnel round-trips while keeping mobile seek snappy */
+const OPEN_RANGE_CHUNK_BYTES = 8 * 1024 * 1024;
 
 function buildCommonHeaders(name: string, st: fs.Stats, download: boolean) {
   const inline = !download && isInlineSafe(name);
@@ -26,7 +26,10 @@ function buildCommonHeaders(name: string, st: fs.Stats, download: boolean) {
   const headers = new Headers();
   headers.set("Content-Type", inline ? mime : "application/octet-stream");
   headers.set("Accept-Ranges", "bytes");
-  headers.set("Cache-Control", "private, max-age=0, must-revalidate");
+  headers.set(
+    "Cache-Control",
+    mime.startsWith("image/") ? "private, max-age=3600" : "private, max-age=0, must-revalidate"
+  );
   headers.set("ETag", `"${st.size}-${Math.floor(st.mtimeMs)}"`);
   headers.set("X-Content-Type-Options", "nosniff");
   if (!isMedia) {
@@ -125,7 +128,7 @@ export async function GET(req: NextRequest) {
     const nodeStream = fs.createReadStream(abs, {
       start,
       end,
-      highWaterMark: 256 * 1024,
+      highWaterMark: 512 * 1024,
     });
 
     // Cancel-safe Web ReadableStream wrapper: prevents Node's Readable.toWeb()

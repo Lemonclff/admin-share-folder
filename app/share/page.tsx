@@ -36,6 +36,12 @@ import {
   ShieldAlert,
   HardDrive,
   ArrowUp,
+  MoreHorizontal,
+  RotateCcw,
+  RotateCw,
+  Loader2,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { PageContainer, PageHeader, EmptyState } from "@/components/ui/layout-components";
@@ -80,6 +86,12 @@ type Sort = "name" | "date" | "size";
 
 const fileUrl = (p: string, download = false) =>
   `/api/share/file?path=${encodeURIComponent(p)}${download ? "&download=1" : ""}`;
+
+const thumbUrl = (p: string) =>
+  `/api/share/thumb?path=${encodeURIComponent(p)}`;
+
+/** 45MB per chunk — safely under Cloudflare Free's 100MB single-request upload limit */
+const CHUNK_SIZE_BYTES = 45 * 1024 * 1024;
 
 function fmtSize(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -168,7 +180,7 @@ function Thumb({ e, compact }: { e: Entry; compact?: boolean }) {
           v ? (
             // eslint-disable-next-line @next/next/no-img-element
             <img
-              src={fileUrl(e.path)}
+              src={thumbUrl(e.path)}
               alt={e.name}
               loading="lazy"
               decoding="async"
@@ -181,26 +193,37 @@ function Thumb({ e, compact }: { e: Entry; compact?: boolean }) {
     );
   }
 
-  if (e.kind === "video" && !failed) {
+  if (e.kind === "video") {
     return (
       <InView className="relative w-full h-full bg-[#171e19]">
         {(v) => (
           <>
-            {v && (
-              <video
-                src={`${fileUrl(e.path)}#t=0.1`}
-                preload="metadata"
-                muted
-                playsInline
+            {v && !failed && (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={thumbUrl(e.path)}
+                alt={e.name}
+                loading="lazy"
+                decoding="async"
                 onError={() => setFailed(true)}
-                className="w-full h-full object-cover pointer-events-none"
+                className="w-full h-full object-cover"
               />
             )}
             <span className="absolute inset-0 flex items-center justify-center">
-              <span className="w-10 h-10 rounded-full bg-[#ffe17c] border-2 border-black flex items-center justify-center shadow-[2px_2px_0px_0px_#000]">
-                <Play size={16} className="text-black fill-black ml-0.5" />
+              <span
+                className={cn(
+                  "rounded-full bg-[#ffe17c] border-2 border-black flex items-center justify-center shadow-[2px_2px_0px_0px_#000]",
+                  compact ? "w-7 h-7" : "w-10 h-10"
+                )}
+              >
+                <Play size={compact ? 12 : 16} className="text-black fill-black ml-0.5" />
               </span>
             </span>
+            {!compact && e.ext && (
+              <span className="absolute top-1.5 right-1.5 rounded-md border border-black bg-[#171e19]/90 text-[#ffe17c] px-1.5 py-0.5 text-[9px] font-mono font-extrabold uppercase">
+                {e.ext}
+              </span>
+            )}
           </>
         )}
       </InView>
@@ -241,7 +264,35 @@ export default function SharePage() {
   const fileInput = useRef<HTMLInputElement>(null);
   const cameraInput = useRef<HTMLInputElement>(null);
   const uploadId = useRef(0);
-  const xhrs = useRef<Map<number, XMLHttpRequest>>(new Map());
+  const xhrs = useRef<Map<number, { abort: () => void }>>(new Map());
+  const dirInitialized = useRef(false);
+
+  /* ---- sync folder path with URL ?dir=... so mobile Back button steps up folders ---- */
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const sp = new URLSearchParams(window.location.search);
+    const initialDir = sp.get("dir") || "";
+    if (initialDir) setPath(initialDir);
+    dirInitialized.current = true;
+
+    const onPop = () => {
+      const nextDir = new URLSearchParams(window.location.search).get("dir") || "";
+      setPath(nextDir);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  useEffect(() => {
+    if (!dirInitialized.current || typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    const current = url.searchParams.get("dir") || "";
+    if (current !== path) {
+      if (path) url.searchParams.set("dir", path);
+      else url.searchParams.delete("dir");
+      window.history.pushState({ dir: path }, "", url.toString());
+    }
+  }, [path]);
 
   /* ---- persist view pref ---- */
   useEffect(() => {
@@ -319,41 +370,90 @@ export default function SharePage() {
     return segs.map((s, i) => ({ label: s, path: segs.slice(0, i + 1).join("/") }));
   }, [path]);
 
-  /* ---- upload ---- */
+  /* ---- upload (auto-switches to 45MB chunked upload for >45MB files to bypass Cloudflare 100MB limit) ---- */
   const uploadOne = useCallback(
     (file: File, dir: string, item: UploadItem) =>
-      new Promise<void>((resolve) => {
-        const xhr = new XMLHttpRequest();
-        xhrs.current.set(item.id, xhr);
-        xhr.open(
-          "PUT",
-          `/api/share/upload?path=${encodeURIComponent(dir)}&name=${encodeURIComponent(file.name)}`
-        );
-        xhr.setRequestHeader("Content-Type", "application/octet-stream");
-        xhr.upload.onprogress = (ev) => {
-          if (!ev.lengthComputable) return;
-          setUploads((u) =>
-            u.map((x) => (x.id === item.id ? { ...x, status: "uploading", progress: ev.loaded / ev.total } : x))
-          );
-        };
+      new Promise<void>(async (resolve) => {
+        const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE_BYTES));
+        const chunkUploadId =
+          totalChunks > 1
+            ? `u${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
+            : null;
+        let aborted = false;
+        let activeXhr: XMLHttpRequest | null = null;
+
+        xhrs.current.set(item.id, {
+          abort: () => {
+            aborted = true;
+            activeXhr?.abort();
+            if (chunkUploadId) {
+              fetch(
+                `/api/share/upload?path=${encodeURIComponent(dir)}&uploadId=${encodeURIComponent(chunkUploadId)}`,
+                { method: "DELETE" }
+              ).catch(() => {});
+            }
+          },
+        });
+
         const finish = (status: UploadItem["status"], error?: string) => {
           xhrs.current.delete(item.id);
           setUploads((u) =>
-            u.map((x) => (x.id === item.id ? { ...x, status, error, progress: status === "done" ? 1 : x.progress } : x))
+            u.map((x) =>
+              x.id === item.id
+                ? { ...x, status, error, progress: status === "done" ? 1 : x.progress }
+                : x
+            )
           );
           resolve();
         };
-        xhr.onload = () => {
-          if (xhr.status >= 200 && xhr.status < 300) finish("done");
-          else {
-            let msg = `HTTP ${xhr.status}`;
-            try { msg = JSON.parse(xhr.responseText).error || msg; } catch { /* ignore */ }
-            finish("error", msg);
+
+        const sendSlice = (blob: Blob, chunkIndex: number, offsetBytes: number) =>
+          new Promise<void>((resSlice, rejSlice) => {
+            const xhr = new XMLHttpRequest();
+            activeXhr = xhr;
+            const qs = chunkUploadId
+              ? `path=${encodeURIComponent(dir)}&name=${encodeURIComponent(file.name)}&uploadId=${encodeURIComponent(chunkUploadId)}&chunkIndex=${chunkIndex}&totalChunks=${totalChunks}`
+              : `path=${encodeURIComponent(dir)}&name=${encodeURIComponent(file.name)}`;
+            xhr.open("PUT", `/api/share/upload?${qs}`);
+            xhr.setRequestHeader("Content-Type", "application/octet-stream");
+            xhr.upload.onprogress = (ev) => {
+              if (!ev.lengthComputable || file.size <= 0) return;
+              const overall = Math.min(1, (offsetBytes + ev.loaded) / file.size);
+              setUploads((u) =>
+                u.map((x) =>
+                  x.id === item.id ? { ...x, status: "uploading", progress: overall } : x
+                )
+              );
+            };
+            xhr.onload = () => {
+              if (xhr.status >= 200 && xhr.status < 300) resSlice();
+              else {
+                let msg = `HTTP ${xhr.status}`;
+                try {
+                  msg = JSON.parse(xhr.responseText).error || msg;
+                } catch {
+                  /* ignore */
+                }
+                rejSlice(new Error(msg));
+              }
+            };
+            xhr.onerror = () => rejSlice(new Error("Network error"));
+            xhr.onabort = () => rejSlice(new Error("Cancelled"));
+            xhr.send(blob);
+          });
+
+        try {
+          for (let i = 0; i < totalChunks; i++) {
+            if (aborted) throw new Error("Cancelled");
+            const start = i * CHUNK_SIZE_BYTES;
+            const end = Math.min(file.size, start + CHUNK_SIZE_BYTES);
+            const slice = totalChunks === 1 ? file : file.slice(start, end);
+            await sendSlice(slice, i, start);
           }
-        };
-        xhr.onerror = () => finish("error", "Network error");
-        xhr.onabort = () => finish("error", "Cancelled");
-        xhr.send(file);
+          finish("done");
+        } catch (err) {
+          finish("error", err instanceof Error ? err.message : "Upload failed");
+        }
       }),
     []
   );
@@ -826,6 +926,8 @@ export default function SharePage() {
             })}
           </div>
         )}
+        {/* Safe bottom spacer so mobile FAB never covers bottom file cards */}
+        <div className="h-36 sm:h-8" aria-hidden="true" />
       </PageContainer>
 
       {/* hidden inputs */}
@@ -1012,12 +1114,23 @@ function Viewer({
   onRename: () => void;
 }) {
   const touch = useRef<{ x: number; y: number } | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const [videoErr, setVideoErr] = useState<string | null>(null);
+  const [videoBuffering, setVideoBuffering] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [zoomed, setZoomed] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [signedToken, setSignedToken] = useState<string | null>(null);
 
+  const posKey = `share-vid-pos:${item.path}`;
+
   useEffect(() => {
     setVideoErr(null);
+    setVideoBuffering(item.kind === "video");
+    setPlaybackRate(1);
+    setZoomed(false);
+    setMoreOpen(false);
     setCopiedUrl(false);
     setSignedToken(null);
     if (item.kind === "video" || item.kind === "audio") {
@@ -1074,17 +1187,32 @@ function Viewer({
     });
   };
 
+  const skipVideo = (deltaSec: number) => {
+    const v = videoRef.current;
+    if (!v) return;
+    v.currentTime = Math.max(0, Math.min(v.duration || 1e9, v.currentTime + deltaSec));
+  };
+
+  const cycleSpeed = () => {
+    const speeds = [1, 1.25, 1.5, 2];
+    const next = speeds[(speeds.indexOf(playbackRate) + 1) % speeds.length];
+    setPlaybackRate(next);
+    if (videoRef.current) videoRef.current.playbackRate = next;
+  };
+
   return (
     <div
       className="fixed inset-0 z-[95] bg-black flex flex-col"
       onTouchStart={(e) => {
+        // Disable horizontal swipe-to-switch on videos (prevents accidental skip while scrubbing!) or zoomed images
+        if (item.kind === "video" || zoomed) return;
         const t = e.touches[0];
         touch.current = { x: t.clientX, y: t.clientY };
       }}
       onTouchEnd={(e) => {
         const s = touch.current;
         touch.current = null;
-        if (!s) return;
+        if (!s || item.kind === "video" || zoomed) return;
         const t = e.changedTouches[0];
         const dx = t.clientX - s.x;
         const dy = t.clientY - s.y;
@@ -1105,21 +1233,47 @@ function Viewer({
             {index + 1} / {total} · {fmtSize(item.size)} · {fmtDate(item.mtime)}
           </div>
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          className="shrink-0 w-10 h-10 rounded-lg bg-black text-[#ffe17c] border-2 border-black flex items-center justify-center"
-          aria-label="Close"
-        >
-          <X size={18} strokeWidth={2.5} />
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {item.kind === "image" && (
+            <button
+              type="button"
+              onClick={() => setZoomed((z) => !z)}
+              className="w-10 h-10 rounded-lg bg-white text-black border-2 border-black flex items-center justify-center"
+              aria-label={zoomed ? "Zoom out" : "Zoom in"}
+            >
+              {zoomed ? <ZoomOut size={17} /> : <ZoomIn size={17} />}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className="w-10 h-10 rounded-lg bg-black text-[#ffe17c] border-2 border-black flex items-center justify-center"
+            aria-label="Close"
+          >
+            <X size={18} strokeWidth={2.5} />
+          </button>
+        </div>
       </div>
 
       {/* stage */}
-      <div className="relative flex-1 min-h-0 flex items-center justify-center bg-[#171e19] p-2">
+      <div
+        className={cn(
+          "relative flex-1 min-h-0 flex items-center justify-center bg-[#171e19] p-2",
+          zoomed && "overflow-auto items-start justify-start"
+        )}
+      >
         {item.kind === "image" ? (
           // eslint-disable-next-line @next/next/no-img-element
-          <img key={item.path} src={fileUrl(item.path)} alt={item.name} className="max-w-full max-h-full object-contain" />
+          <img
+            key={item.path}
+            src={fileUrl(item.path)}
+            alt={item.name}
+            onDoubleClick={() => setZoomed((z) => !z)}
+            className={cn(
+              "transition-transform cursor-zoom-in select-none",
+              zoomed ? "w-[200%] max-w-none cursor-zoom-out" : "max-w-full max-h-full object-contain"
+            )}
+          />
         ) : item.kind === "video" ? (
           videoErr ? (
             <div className="max-w-md w-full rounded-2xl border-2 border-black bg-[#ffe17c] text-black p-5 shadow-[6px_6px_0px_0px_#000] space-y-3 text-center">
@@ -1158,31 +1312,76 @@ function Viewer({
               </div>
             </div>
           ) : (
-            <video
-              key={item.path}
-              src={fileUrl(item.path)}
-              controls
-              playsInline
-              preload="metadata"
-              onError={(e) => {
-                const err = e.currentTarget.error;
-                const codeMap: Record<number, string> = {
-                  1: "載入中斷（MEDIA_ERR_ABORTED）",
-                  2: "網路連線中斷（MEDIA_ERR_NETWORK）",
-                  3: "影片解碼失敗（MEDIA_ERR_DECODE — 常見於 H.265 / HEVC 編碼）",
-                  4: "瀏覽器不支援此影片編碼（MEDIA_ERR_SRC_NOT_SUPPORTED — 例如 HEVC hev1 / MKV）",
-                };
-                setVideoErr(codeMap[err?.code || 4] || "無法載入影片");
-              }}
-              className="max-w-full max-h-full rounded-xl border-2 border-black bg-black"
-            />
+            <div className="relative w-full h-full flex items-center justify-center">
+              {videoBuffering && (
+                <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
+                  <div className="rounded-xl border-2 border-black bg-[#ffe17c] text-black px-3.5 py-2 text-xs font-extrabold inline-flex items-center gap-2 shadow-[4px_4px_0px_0px_#000]">
+                    <Loader2 size={15} className="animate-spin" />
+                    影片緩衝中…
+                  </div>
+                </div>
+              )}
+              <video
+                ref={videoRef}
+                key={item.path}
+                src={fileUrl(item.path)}
+                controls
+                autoPlay
+                playsInline
+                preload="auto"
+                onLoadedMetadata={(e) => {
+                  const v = e.currentTarget;
+                  v.playbackRate = playbackRate;
+                  try {
+                    const saved = Number(localStorage.getItem(posKey) || 0);
+                    if (saved > 5 && v.duration && saved < v.duration - 8) {
+                      v.currentTime = saved;
+                    }
+                  } catch {
+                    /* ignore */
+                  }
+                }}
+                onWaiting={() => setVideoBuffering(true)}
+                onCanPlay={() => setVideoBuffering(false)}
+                onPlaying={() => setVideoBuffering(false)}
+                onTimeUpdate={(e) => {
+                  const t = e.currentTarget.currentTime;
+                  if (Math.floor(t) % 3 === 0) {
+                    try {
+                      localStorage.setItem(posKey, String(Math.floor(t)));
+                    } catch {
+                      /* ignore */
+                    }
+                  }
+                }}
+                onEnded={() => {
+                  try {
+                    localStorage.removeItem(posKey);
+                  } catch {
+                    /* ignore */
+                  }
+                }}
+                onError={(e) => {
+                  setVideoBuffering(false);
+                  const err = e.currentTarget.error;
+                  const codeMap: Record<number, string> = {
+                    1: "載入中斷（MEDIA_ERR_ABORTED）",
+                    2: "網路連線中斷（MEDIA_ERR_NETWORK）",
+                    3: "影片解碼失敗（MEDIA_ERR_DECODE — 常見於 H.265 / HEVC 編碼）",
+                    4: "瀏覽器不支援此影片編碼（MEDIA_ERR_SRC_NOT_SUPPORTED — 例如 HEVC hev1 / MKV）",
+                  };
+                  setVideoErr(codeMap[err?.code || 4] || "無法載入影片");
+                }}
+                className="max-w-full max-h-full rounded-xl border-2 border-black bg-black"
+              />
+            </div>
           )
         ) : (
           <div className="flex flex-col items-center gap-4 p-6">
             <div className="w-24 h-24 rounded-2xl bg-[#b7c6c2] border-2 border-black flex items-center justify-center">
               <FileAudio size={44} />
             </div>
-            <audio key={item.path} src={fileUrl(item.path)} controls className="w-72 max-w-full" />
+            <audio key={item.path} src={fileUrl(item.path)} controls autoPlay className="w-72 max-w-full" />
           </div>
         )}
 
@@ -1208,13 +1407,53 @@ function Viewer({
         )}
       </div>
 
-      {/* bottom actions */}
+      {/* Quick Video Controls Strip (±10s, Speed, Direct VLC Launch) */}
+      {item.kind === "video" && !videoErr && (
+        <div className="flex items-center justify-center gap-2 px-3 py-2 bg-[#222b25] border-t-2 border-black">
+          <button
+            type="button"
+            onClick={() => skipVideo(-10)}
+            className="h-9 px-3 rounded-lg bg-white text-black border-2 border-black inline-flex items-center gap-1 text-xs font-extrabold"
+          >
+            <RotateCcw size={13} /> -10s
+          </button>
+          <button
+            type="button"
+            onClick={cycleSpeed}
+            className="h-9 px-3 rounded-lg bg-[#ffe17c] text-black border-2 border-black font-mono text-xs font-extrabold min-w-[58px]"
+          >
+            {playbackRate}×
+          </button>
+          <button
+            type="button"
+            onClick={() => skipVideo(10)}
+            className="h-9 px-3 rounded-lg bg-white text-black border-2 border-black inline-flex items-center gap-1 text-xs font-extrabold"
+          >
+            +10s <RotateCw size={13} />
+          </button>
+          {signedToken && (
+            <a
+              href={`vlc://${absSignedUrl}`}
+              className="h-9 px-3 rounded-lg bg-[#171e19] text-[#ffe17c] border-2 border-black inline-flex items-center gap-1 text-xs font-extrabold"
+            >
+              <Play size={12} /> VLC 開啟
+            </a>
+          )}
+        </div>
+      )}
+
+      {/* bottom actions (mobile-safe, zero overflow on 375px screens) */}
       <div
-        className="flex items-center justify-center gap-2.5 px-3 py-3 bg-[#171e19] border-t-2 border-black"
+        className="relative flex items-center justify-center gap-2 px-3 py-2.5 bg-[#171e19] border-t-2 border-black"
         style={{ paddingBottom: "max(0.75rem, env(safe-area-inset-bottom))" }}
       >
         {total > 1 && (
-          <button type="button" onClick={onPrev} className="sm:hidden h-11 w-11 rounded-xl bg-white text-black border-2 border-black flex items-center justify-center" aria-label="Previous">
+          <button
+            type="button"
+            onClick={onPrev}
+            className="sm:hidden h-11 w-11 shrink-0 rounded-xl bg-white text-black border-2 border-black flex items-center justify-center"
+            aria-label="Previous"
+          >
             <ChevronLeft size={18} />
           </button>
         )}
@@ -1222,26 +1461,77 @@ function Viewer({
           <button
             type="button"
             onClick={handleCopyUrl}
-            className="h-11 px-3.5 rounded-xl bg-[#b7c6c2] text-black border-2 border-black shadow-[3px_3px_0px_0px_#000] inline-flex items-center gap-1.5 text-xs font-extrabold"
+            className="h-11 px-3 rounded-xl bg-[#b7c6c2] text-black border-2 border-black shadow-[3px_3px_0px_0px_#000] inline-flex items-center gap-1.5 text-xs font-extrabold whitespace-nowrap"
           >
-            <Play size={14} /> {copiedUrl ? "已複製 ✓" : "VLC 連結"}
+            <Play size={14} /> {copiedUrl ? "已複製 ✓" : "複製連結"}
           </button>
         )}
         <a
           href={fileUrl(item.path, true)}
           download={item.name}
-          className="h-11 px-4 rounded-xl bg-[#ffe17c] text-black border-2 border-black shadow-[3px_3px_0px_0px_#000] inline-flex items-center gap-2 text-xs font-extrabold"
+          className="h-11 px-3.5 rounded-xl bg-[#ffe17c] text-black border-2 border-black shadow-[3px_3px_0px_0px_#000] inline-flex items-center gap-1.5 text-xs font-extrabold whitespace-nowrap"
         >
-          <Download size={16} /> 下載
+          <Download size={15} /> 下載
         </a>
-        <button type="button" onClick={onRename} className="h-11 px-4 rounded-xl bg-white text-black border-2 border-black shadow-[3px_3px_0px_0px_#000] inline-flex items-center gap-2 text-xs font-extrabold">
+
+        {/* Desktop shows Rename & Delete inline; Mobile tucks them into More popover */}
+        <button
+          type="button"
+          onClick={onRename}
+          className="hidden sm:inline-flex h-11 px-4 rounded-xl bg-white text-black border-2 border-black shadow-[3px_3px_0px_0px_#000] items-center gap-2 text-xs font-extrabold"
+        >
           <Pencil size={15} /> 改名
         </button>
-        <button type="button" onClick={onDelete} className="h-11 px-4 rounded-xl bg-[#ff5f57] text-black border-2 border-black shadow-[3px_3px_0px_0px_#000] inline-flex items-center gap-2 text-xs font-extrabold">
+        <button
+          type="button"
+          onClick={onDelete}
+          className="hidden sm:inline-flex h-11 px-4 rounded-xl bg-[#ff5f57] text-black border-2 border-black shadow-[3px_3px_0px_0px_#000] items-center gap-2 text-xs font-extrabold"
+        >
           <Trash2 size={15} /> 刪除
         </button>
+
+        <div className="relative sm:hidden">
+          <button
+            type="button"
+            onClick={() => setMoreOpen((m) => !m)}
+            className="h-11 w-11 rounded-xl bg-white text-black border-2 border-black shadow-[3px_3px_0px_0px_#000] flex items-center justify-center"
+            aria-label="More actions"
+          >
+            <MoreHorizontal size={18} />
+          </button>
+          {moreOpen && (
+            <div className="absolute right-0 bottom-14 w-36 rounded-xl border-2 border-black bg-white text-black shadow-[4px_4px_0px_0px_#000] overflow-hidden z-20">
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreOpen(false);
+                  onRename();
+                }}
+                className="w-full px-3.5 py-2.5 text-left text-xs font-extrabold flex items-center gap-2 hover:bg-[#ffe17c]/50 border-b border-black/15"
+              >
+                <Pencil size={14} /> 重新命名
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreOpen(false);
+                  onDelete();
+                }}
+                className="w-full px-3.5 py-2.5 text-left text-xs font-extrabold text-red-700 flex items-center gap-2 hover:bg-red-50"
+              >
+                <Trash2 size={14} /> 刪除檔案
+              </button>
+            </div>
+          )}
+        </div>
+
         {total > 1 && (
-          <button type="button" onClick={onNext} className="sm:hidden h-11 w-11 rounded-xl bg-white text-black border-2 border-black flex items-center justify-center" aria-label="Next">
+          <button
+            type="button"
+            onClick={onNext}
+            className="sm:hidden h-11 w-11 shrink-0 rounded-xl bg-white text-black border-2 border-black flex items-center justify-center"
+            aria-label="Next"
+          >
             <ChevronRight size={18} />
           </button>
         )}
