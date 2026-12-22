@@ -1313,7 +1313,7 @@ function Viewer({
 
   return (
     <div
-      className="fixed inset-0 z-[95] bg-black flex flex-col"
+      className="fixed inset-x-0 top-0 z-[120] w-full h-[100dvh] max-h-[100dvh] bg-black flex flex-col overflow-hidden"
       onTouchStart={(e) => {
         // Disable horizontal swipe-to-switch on videos (prevents accidental skip while scrubbing!) or zoomed images
         if (item.kind === "video" || zoomed) return;
@@ -1335,8 +1335,8 @@ function Viewer({
     >
       {/* top bar */}
       <div
-        className="flex items-center justify-between gap-2 px-3 py-2.5 bg-[#ffe17c] border-b-2 border-black text-black"
-        style={{ paddingTop: "max(0.625rem, env(safe-area-inset-top))" }}
+        className="shrink-0 flex items-center justify-between gap-2 px-3 py-2 bg-[#ffe17c] border-b-2 border-black text-black"
+        style={{ paddingTop: "max(0.5rem, env(safe-area-inset-top))" }}
       >
         <div className="min-w-0">
           <div className="text-sm font-extrabold truncate">{item.name}</div>
@@ -1369,8 +1369,8 @@ function Viewer({
       {/* stage */}
       <div
         className={cn(
-          "relative flex-1 min-h-0 flex items-center justify-center bg-[#171e19] p-2",
-          zoomed && "overflow-auto items-start justify-start"
+          "relative flex-1 min-h-0 min-w-0 flex items-center justify-center bg-[#171e19] p-2",
+          zoomed ? "overflow-auto items-start justify-start" : "overflow-hidden"
         )}
       >
         {item.kind === "image" ? (
@@ -1387,7 +1387,7 @@ function Viewer({
           />
         ) : item.kind === "video" ? (
           videoErr ? (
-            <div className="max-w-md w-full rounded-2xl border-2 border-black bg-[#ffe17c] text-black p-5 shadow-[6px_6px_0px_0px_#000] space-y-3 text-center">
+            <div className="w-full max-w-md max-h-full overflow-y-auto rounded-2xl border-2 border-black bg-[#ffe17c] text-black p-4 sm:p-5 shadow-[6px_6px_0px_0px_#000] space-y-2.5 text-center">
               <div className="font-display text-base font-extrabold">
                 瀏覽器無法直接解碼此影片格式
               </div>
@@ -1432,7 +1432,7 @@ function Viewer({
               </div>
             </div>
           ) : (
-            <div className="relative w-full h-full flex items-center justify-center">
+            <div className="relative w-full h-full min-h-0 min-w-0 flex items-center justify-center overflow-hidden">
               {videoBuffering && (
                 <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
                   <div className="rounded-xl border-2 border-black bg-[#ffe17c] text-black px-3.5 py-2 text-xs font-extrabold inline-flex items-center gap-2 shadow-[4px_4px_0px_0px_#000]">
@@ -1492,7 +1492,7 @@ function Viewer({
                   };
                   setVideoErr(codeMap[err?.code || 4] || "無法載入影片");
                 }}
-                className="max-w-full max-h-full rounded-xl border-2 border-black bg-black"
+                className="w-full h-full max-w-full max-h-full object-contain rounded-xl border-2 border-black bg-black"
               />
             </div>
           )
@@ -1529,25 +1529,25 @@ function Viewer({
 
       {/* Quick Video Controls Strip (±10s, Speed, Direct VLC Launch) */}
       {item.kind === "video" && !videoErr && (
-        <div className="flex flex-wrap items-center justify-center gap-2 px-3 py-2 bg-[#222b25] border-t-2 border-black">
+        <div className="shrink-0 flex flex-wrap items-center justify-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 sm:py-2 bg-[#222b25] border-t-2 border-black">
           <button
             type="button"
             onClick={() => skipVideo(-10)}
-            className="h-9 px-3 rounded-lg bg-white text-black border-2 border-black inline-flex items-center gap-1 text-xs font-extrabold"
+            className="h-9 px-2.5 sm:px-3 rounded-lg bg-white text-black border-2 border-black inline-flex items-center gap-1 text-xs font-extrabold whitespace-nowrap"
           >
             <RotateCcw size={13} /> -10s
           </button>
           <button
             type="button"
             onClick={cycleSpeed}
-            className="h-9 px-3 rounded-lg bg-[#ffe17c] text-black border-2 border-black font-mono text-xs font-extrabold min-w-[58px]"
+            className="h-9 px-2.5 sm:px-3 rounded-lg bg-[#ffe17c] text-black border-2 border-black font-mono text-xs font-extrabold min-w-[50px]"
           >
             {playbackRate}×
           </button>
           <button
             type="button"
             onClick={() => skipVideo(10)}
-            className="h-9 px-3 rounded-lg bg-white text-black border-2 border-black inline-flex items-center gap-1 text-xs font-extrabold"
+            className="h-9 px-2.5 sm:px-3 rounded-lg bg-white text-black border-2 border-black inline-flex items-center gap-1 text-xs font-extrabold whitespace-nowrap"
           >
             +10s <RotateCw size={13} />
           </button>
@@ -1555,7 +1555,7 @@ function Viewer({
             type="button"
             onClick={() => handleOpenVlc(false)}
             disabled={vlcLaunching}
-            className="h-9 px-3 rounded-lg bg-[#ff8800] text-black border-2 border-black shadow-[2px_2px_0px_0px_#000] inline-flex items-center gap-1.5 text-xs font-extrabold active:translate-x-[2px] active:translate-y-[2px] active:shadow-none disabled:opacity-60"
+            className="h-9 px-2.5 sm:px-3 rounded-lg bg-[#ff8800] text-black border-2 border-black shadow-[2px_2px_0px_0px_#000] inline-flex items-center gap-1.5 text-xs font-extrabold whitespace-nowrap active:translate-x-[2px] active:translate-y-[2px] active:shadow-none disabled:opacity-60"
           >
             {vlcLaunching ? (
               <Loader2 size={12} className="animate-spin" />
@@ -1567,10 +1567,10 @@ function Viewer({
         </div>
       )}
 
-      {/* bottom actions (mobile-safe, zero overflow on 375px screens) */}
+      {/* bottom actions (mobile-safe, zero overflow on 360px screens) */}
       <div
-        className="relative flex items-center justify-center gap-2 px-3 py-2.5 bg-[#171e19] border-t-2 border-black"
-        style={{ paddingBottom: "max(0.75rem, env(safe-area-inset-bottom))" }}
+        className="shrink-0 relative flex items-center justify-center gap-1.5 sm:gap-2 px-2 sm:px-3 py-2 bg-[#171e19] border-t-2 border-black"
+        style={{ paddingBottom: "max(0.625rem, env(safe-area-inset-bottom))" }}
       >
         {total > 1 && (
           <button
