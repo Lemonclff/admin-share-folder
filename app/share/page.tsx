@@ -90,6 +90,39 @@ const fileUrl = (p: string, download = false) =>
 const thumbUrl = (p: string) =>
   `/api/share/thumb?path=${encodeURIComponent(p)}`;
 
+function buildVlcUrl(signedAbsUrl: string): string {
+  if (typeof navigator !== "undefined") {
+    const ua = navigator.userAgent || "";
+    const isIos =
+      /iPhone|iPad|iPod/i.test(ua) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    if (isIos) {
+      // Official VLC for Mobile x-callback URL preserves query strings (?path=...&st=...) safely
+      return `vlc-x-callback://x-callback-url/stream?url=${encodeURIComponent(signedAbsUrl)}`;
+    }
+    if (/Android/i.test(ua)) {
+      const scheme = signedAbsUrl.startsWith("https://") ? "https" : "http";
+      const withoutScheme = signedAbsUrl.replace(/^https?:\/\//, "");
+      return `intent://${withoutScheme}#Intent;scheme=${scheme};package=org.videolan.vlc;type=video/*;end`;
+    }
+  }
+  return `vlc://${signedAbsUrl}`;
+}
+
+async function fetchSignedAbsUrl(p: string): Promise<string | null> {
+  try {
+    const res = await fetch(`/api/share/sign?path=${encodeURIComponent(p)}`, { cache: "no-store" });
+    if (!res.ok) return null;
+    const j = await res.json();
+    if (j?.ok && j.token) {
+      return `${window.location.origin}${fileUrl(p)}&st=${encodeURIComponent(j.token)}`;
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
 /** 45MB per chunk — safely under Cloudflare Free's 100MB single-request upload limit */
 const CHUNK_SIZE_BYTES = 45 * 1024 * 1024;
 
@@ -593,6 +626,27 @@ export default function SharePage() {
 
   const goUp = () => setPath(path.split("/").slice(0, -1).join("/"));
 
+  const [vlcOpeningPath, setVlcOpeningPath] = useState<string | null>(null);
+  const openInVlc = useCallback(
+    async (e: Entry) => {
+      if (vlcOpeningPath === e.path) return;
+      setVlcOpeningPath(e.path);
+      try {
+        const signed = await fetchSignedAbsUrl(e.path);
+        if (!signed) {
+          toast.error("取得 VLC 串流連結失敗，請確認已登入 Admin");
+          return;
+        }
+        const vlcLink = buildVlcUrl(signed);
+        window.location.href = vlcLink;
+        toast.success("正在喚起 VLC 播放器…（若未安裝，可點影片內複製連結）");
+      } finally {
+        setVlcOpeningPath(null);
+      }
+    },
+    [vlcOpeningPath, toast]
+  );
+
   /* ---- gate ---- */
   if (auth === "denied") {
     return (
@@ -858,6 +912,26 @@ export default function SharePage() {
                       </div>
                     </div>
                   </button>
+                  {!selectMode && e.kind === "video" && (
+                    <button
+                      type="button"
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        openInVlc(e);
+                      }}
+                      disabled={vlcOpeningPath === e.path}
+                      title="用 VLC 開啟觀看"
+                      aria-label={`Open ${e.name} in VLC`}
+                      className="absolute bottom-[54px] right-1.5 z-10 inline-flex items-center gap-1 rounded-md border-2 border-black bg-[#171e19]/95 px-2 py-0.5 text-[10px] font-extrabold text-[#ffe17c] shadow-[2px_2px_0px_0px_#000] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none disabled:opacity-60"
+                    >
+                      {vlcOpeningPath === e.path ? (
+                        <Loader2 size={10} className="animate-spin" />
+                      ) : (
+                        <Play size={10} fill="currentColor" />
+                      )}
+                      VLC
+                    </button>
+                  )}
                   {selectMode && (
                     <span
                       className={cn(
@@ -900,6 +974,23 @@ export default function SharePage() {
                     </span>
                   ) : (
                     <div className="flex items-center gap-1.5 shrink-0">
+                      {e.kind === "video" && (
+                        <button
+                          type="button"
+                          onClick={() => openInVlc(e)}
+                          disabled={vlcOpeningPath === e.path}
+                          className="h-9 px-2.5 rounded-lg bg-[#171e19] text-[#ffe17c] border-2 border-black inline-flex items-center gap-1 text-[11px] font-extrabold disabled:opacity-60"
+                          title="用 VLC 開啟觀看"
+                          aria-label={`Open ${e.name} in VLC`}
+                        >
+                          {vlcOpeningPath === e.path ? (
+                            <Loader2 size={12} className="animate-spin" />
+                          ) : (
+                            <Play size={12} fill="currentColor" />
+                          )}
+                          VLC
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
@@ -1122,6 +1213,7 @@ function Viewer({
   const [moreOpen, setMoreOpen] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [signedToken, setSignedToken] = useState<string | null>(null);
+  const [vlcLaunching, setVlcLaunching] = useState(false);
 
   const posKey = `share-vid-pos:${item.path}`;
 
@@ -1166,6 +1258,25 @@ function Viewer({
     typeof window !== "undefined"
       ? `${window.location.origin}${fileUrl(item.path)}${signedToken ? `&st=${encodeURIComponent(signedToken)}` : ""}`
       : fileUrl(item.path);
+
+  const handleOpenVlc = async (useLegacyScheme = false) => {
+    if (vlcLaunching) return;
+    setVlcLaunching(true);
+    try {
+      let targetUrl = absSignedUrl;
+      if (!signedToken) {
+        const fetched = await fetchSignedAbsUrl(item.path);
+        if (fetched) {
+          targetUrl = fetched;
+          const m = fetched.match(/[?&]st=([^&]+)/);
+          if (m) setSignedToken(decodeURIComponent(m[1]));
+        }
+      }
+      window.location.href = useLegacyScheme ? `vlc://${targetUrl}` : buildVlcUrl(targetUrl);
+    } finally {
+      setVlcLaunching(false);
+    }
+  };
 
   const handleCopyUrl = async () => {
     let urlToCopy = absSignedUrl;
@@ -1287,14 +1398,23 @@ function Viewer({
                 常見原因：影片採用 H.265 / HEVC（hev1）編碼或非瀏覽器支援的音訊格式。建議直接下載，或在手機使用 VLC / nPlayer 開啟。
               </p>
               <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                {signedToken && (
-                  <a
-                    href={`vlc://${absSignedUrl}`}
-                    className="neo-btn inline-flex items-center gap-1.5 bg-[#171e19] text-[#ffe17c] px-4 min-h-[40px] text-xs font-extrabold"
-                  >
-                    <Play size={14} /> 用 VLC 播放
-                  </a>
-                )}
+                <button
+                  type="button"
+                  onClick={() => handleOpenVlc(false)}
+                  disabled={vlcLaunching}
+                  className="neo-btn inline-flex items-center gap-1.5 bg-[#171e19] text-[#ffe17c] px-4 min-h-[40px] text-xs font-extrabold disabled:opacity-60"
+                >
+                  {vlcLaunching ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} fill="currentColor" />}
+                  用 VLC 開啟（推薦）
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenVlc(true)}
+                  disabled={vlcLaunching}
+                  className="neo-btn inline-flex items-center gap-1.5 bg-[#ff8800] text-black px-3.5 min-h-[40px] text-xs font-extrabold disabled:opacity-60"
+                >
+                  備用 vlc://
+                </button>
                 <button
                   type="button"
                   onClick={handleCopyUrl}
@@ -1409,7 +1529,7 @@ function Viewer({
 
       {/* Quick Video Controls Strip (±10s, Speed, Direct VLC Launch) */}
       {item.kind === "video" && !videoErr && (
-        <div className="flex items-center justify-center gap-2 px-3 py-2 bg-[#222b25] border-t-2 border-black">
+        <div className="flex flex-wrap items-center justify-center gap-2 px-3 py-2 bg-[#222b25] border-t-2 border-black">
           <button
             type="button"
             onClick={() => skipVideo(-10)}
@@ -1431,14 +1551,19 @@ function Viewer({
           >
             +10s <RotateCw size={13} />
           </button>
-          {signedToken && (
-            <a
-              href={`vlc://${absSignedUrl}`}
-              className="h-9 px-3 rounded-lg bg-[#171e19] text-[#ffe17c] border-2 border-black inline-flex items-center gap-1 text-xs font-extrabold"
-            >
-              <Play size={12} /> VLC 開啟
-            </a>
-          )}
+          <button
+            type="button"
+            onClick={() => handleOpenVlc(false)}
+            disabled={vlcLaunching}
+            className="h-9 px-3 rounded-lg bg-[#ff8800] text-black border-2 border-black shadow-[2px_2px_0px_0px_#000] inline-flex items-center gap-1.5 text-xs font-extrabold active:translate-x-[2px] active:translate-y-[2px] active:shadow-none disabled:opacity-60"
+          >
+            {vlcLaunching ? (
+              <Loader2 size={12} className="animate-spin" />
+            ) : (
+              <Play size={12} fill="currentColor" />
+            )}
+            用 VLC 開啟
+          </button>
         </div>
       )}
 
