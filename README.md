@@ -172,6 +172,21 @@ ingress:
   - service: http_status:404
 ```
 
+### 7. 免費替代方案：透過 Tailscale 遠端存取（免網域、免開 Port）
+如果沒有 Cloudflare Tunnel 或自有網域，推薦使用 **Tailscale**（免費版支援最多 100 台裝置、不限流量、無須設定路由器 Port Forwarding）：
+
+1. 在本機與手機／筆電安裝 [Tailscale](https://tailscale.com/download) 並登入同一個帳號。
+2. 在本機執行以下指令，將 `localhost:3000` 透過 Tailscale Serve 自動轉成有效的 HTTPS 網址（解決 `NODE_ENV=production` 的 `Secure` Cookie 問題）：
+   ```bash
+   tailscale serve --bg 3000
+   ```
+3. 執行後會顯示你的專屬 HTTPS 網址（例如 `https://<你的裝置名稱>.<tailnet>.ts.net`），只要連上 Tailscale 即可在手機或外網安全存取與串流大檔。
+4. 若要查看或關閉轉發：
+   ```bash
+   tailscale serve status
+   tailscale serve --https=443 off
+   ```
+
 ---
 
 ## 🔌 API 端點一覽
