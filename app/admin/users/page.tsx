@@ -17,6 +17,7 @@ export default function AdminUsersPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [busyId, setBusyId] = useState<number | null>(null);
+  const [notice, setNotice] = useState("");
 
   async function loadUsers() {
     setLoading(true);
@@ -43,6 +44,7 @@ export default function AdminUsersPage() {
   async function toggleAdmin(u: UserRow) {
     setBusyId(u.id);
     setError("");
+    setNotice("");
     try {
       const res = await fetch("/api/admin/users", {
         method: "PATCH",
@@ -54,7 +56,35 @@ export default function AdminUsersPage() {
         setError(data.error || "更新失敗");
         return;
       }
+      setNotice(`已更新「${u.username}」的權限`);
       await loadUsers();
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function resetPassword(u: UserRow) {
+    const pwd = prompt(`請輸入「${u.username}」的新密碼（至少 6 字元）：`);
+    if (pwd === null) return;
+    if (pwd.length < 6) {
+      setError("新密碼需至少 6 字元");
+      return;
+    }
+    setBusyId(u.id);
+    setError("");
+    setNotice("");
+    try {
+      const res = await fetch("/api/admin/users", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userId: u.id, newPassword: pwd }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        setError(data.error || "重設密碼失敗");
+        return;
+      }
+      setNotice(`已重設「${u.username}」的密碼`);
     } finally {
       setBusyId(null);
     }
@@ -106,6 +136,12 @@ export default function AdminUsersPage() {
         {error && (
           <div className="p-4 bg-red-100 border-2 border-black rounded-xl text-red-900 font-bold text-sm shadow-[4px_4px_0px_0px_#000]">
             {error}
+          </div>
+        )}
+
+        {notice && (
+          <div className="p-4 bg-green-100 border-2 border-black rounded-xl text-green-900 font-bold text-sm shadow-[4px_4px_0px_0px_#000]">
+            {notice}
           </div>
         )}
 
@@ -169,6 +205,13 @@ export default function AdminUsersPage() {
                         )}
                       </td>
                       <td className="py-3 px-3 text-right space-x-2">
+                        <button
+                          disabled={busyId === u.id}
+                          onClick={() => resetPassword(u)}
+                          className="px-3 py-1 bg-[#ffe17c] border-2 border-black rounded-lg text-xs font-black shadow-[2px_2px_0px_0px_#000] disabled:opacity-50"
+                        >
+                          重設密碼
+                        </button>
                         {!u.isSuperAdmin && (
                           <>
                             <button

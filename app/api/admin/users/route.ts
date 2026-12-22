@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { hash } from "bcryptjs";
 import { verifyToken } from "@/lib/auth";
 import { query, queryOne } from "@/lib/db";
 import { isSuperAdmin } from "@/lib/permissions";
@@ -80,9 +81,9 @@ export async function PATCH(req: NextRequest) {
   if (auth.error) return auth.error;
 
   try {
-    const { userId, isAdmin } = await req.json();
+    const { userId, isAdmin, newPassword } = await req.json();
     const id = Number(userId);
-    if (!Number.isFinite(id) || typeof isAdmin !== "boolean") {
+    if (!Number.isFinite(id)) {
       return NextResponse.json(
         { ok: false, error: "參數格式錯誤" },
         { status: 400, headers: NO_STORE }
@@ -100,14 +101,29 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    if (isSuperAdmin(target.username)) {
-      return NextResponse.json(
-        { ok: false, error: "Super Admin 帳號不可被降級或限制" },
-        { status: 403, headers: NO_STORE }
-      );
+    if (typeof isAdmin === "boolean") {
+      if (isSuperAdmin(target.username)) {
+        return NextResponse.json(
+          { ok: false, error: "Super Admin 帳號不可被降級或限制" },
+          { status: 403, headers: NO_STORE }
+        );
+      }
+      await query("UPDATE users SET is_admin = $1 WHERE id = $2", [isAdmin, id]);
     }
 
-    await query("UPDATE users SET is_admin = $1 WHERE id = $2", [isAdmin, id]);
+    if (typeof newPassword === "string" && newPassword.length > 0) {
+      if (newPassword.length < 6) {
+        return NextResponse.json(
+          { ok: false, error: "新密碼需至少 6 字元" },
+          { status: 400, headers: NO_STORE }
+        );
+      }
+      const passwordHash = await hash(newPassword, 10);
+      await query("UPDATE users SET password_hash = $1 WHERE id = $2", [
+        passwordHash,
+        id,
+      ]);
+    }
 
     return NextResponse.json({ ok: true }, { headers: NO_STORE });
   } catch (e) {
