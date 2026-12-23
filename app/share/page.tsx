@@ -10,6 +10,7 @@ import {
   type DragEvent,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import {
   Folder,
   FolderPlus,
@@ -1311,7 +1312,7 @@ function Viewer({
     if (videoRef.current) videoRef.current.playbackRate = next;
   };
 
-  return (
+  const content = (
     <div
       className="fixed inset-x-0 top-0 z-[120] w-full h-[100dvh] max-h-[100dvh] bg-black flex flex-col overflow-hidden"
       onTouchStart={(e) => {
@@ -1663,4 +1664,6 @@ function Viewer({
       </div>
     </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(content, document.body) : content;
 }
