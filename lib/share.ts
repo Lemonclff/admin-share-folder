@@ -26,7 +26,11 @@ export type FileKind = "folder" | "image" | "video" | "audio" | "pdf" | "text" |
 const IMAGE_EXT = new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp", "avif", "heic", "heif"]);
 const VIDEO_EXT = new Set(["mp4", "mov", "m4v", "webm", "mkv", "avi", "3gp", "mpeg", "mpg", "ogv"]);
 const AUDIO_EXT = new Set(["mp3", "m4a", "aac", "wav", "flac", "ogg", "opus"]);
-const TEXT_EXT = new Set(["txt", "md", "log", "json", "csv"]);
+const TEXT_EXT = new Set([
+  "txt", "md", "log", "json", "csv",
+  "yml", "yaml", "xml", "ini", "toml",
+  "ts", "tsx", "js", "jsx", "py", "sh", "ps1", "sql", "css", "srt", "vtt",
+]);
 
 export const MIME: Record<string, string> = {
   jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif",
@@ -40,7 +44,15 @@ export const MIME: Record<string, string> = {
   pdf: "application/pdf",
   txt: "text/plain; charset=utf-8", md: "text/plain; charset=utf-8",
   log: "text/plain; charset=utf-8", json: "text/plain; charset=utf-8",
-  csv: "text/plain; charset=utf-8",
+  csv: "text/plain; charset=utf-8", yml: "text/plain; charset=utf-8",
+  yaml: "text/plain; charset=utf-8", xml: "text/plain; charset=utf-8",
+  ini: "text/plain; charset=utf-8", toml: "text/plain; charset=utf-8",
+  ts: "text/plain; charset=utf-8", tsx: "text/plain; charset=utf-8",
+  js: "text/plain; charset=utf-8", jsx: "text/plain; charset=utf-8",
+  py: "text/plain; charset=utf-8", sh: "text/plain; charset=utf-8",
+  ps1: "text/plain; charset=utf-8", sql: "text/plain; charset=utf-8",
+  css: "text/plain; charset=utf-8", srt: "text/plain; charset=utf-8",
+  vtt: "text/vtt; charset=utf-8",
 };
 
 export function extOf(name: string): string {

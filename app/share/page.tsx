@@ -9,6 +9,7 @@ import {
   type ChangeEvent,
   type DragEvent,
   type ReactNode,
+  type TouchEvent,
 } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -37,12 +38,21 @@ import {
   ShieldAlert,
   HardDrive,
   ArrowUp,
+  ArrowDown,
   MoreHorizontal,
   RotateCcw,
   RotateCw,
   Loader2,
   ZoomIn,
   ZoomOut,
+  FolderInput,
+  ListVideo,
+  Subtitles,
+  Copy,
+  Check,
+  Clock,
+  Globe,
+  SkipForward,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { PageContainer, PageHeader, EmptyState } from "@/components/ui/layout-components";
@@ -59,6 +69,7 @@ type Kind = "folder" | "image" | "video" | "audio" | "pdf" | "text" | "other";
 interface Entry {
   name: string;
   path: string;
+  parentDir?: string;
   kind: Kind;
   ext: string;
   size: number;
@@ -71,6 +82,88 @@ interface Listing {
   maxUploadBytes: number;
   entries: Entry[];
   stats: { files: number; folders: number; bytes: number };
+  diskFreeBytes?: number;
+  diskTotalBytes?: number;
+  searchMode?: boolean;
+  searchQuery?: string;
+}
+
+interface WatchMeta {
+  path: string;
+  name: string;
+  pos: number;
+  duration: number;
+  updatedAt: number;
+  size: number;
+  mtime: number;
+  ext: string;
+}
+
+interface FolderChoice {
+  path: string;
+  name: string;
+  depth: number;
+}
+
+const WATCH_META_KEY = "share-vid-meta-v1";
+
+function loadWatchMap(): Record<string, WatchMeta> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = localStorage.getItem(WATCH_META_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, WatchMeta>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveWatchProgress(item: Entry, pos: number, duration: number) {
+  if (typeof window === "undefined" || !Number.isFinite(pos) || pos < 3) return;
+  try {
+    const map = loadWatchMap();
+    map[item.path] = {
+      path: item.path,
+      name: item.name,
+      pos: Math.floor(pos),
+      duration: Number.isFinite(duration) && duration > 0 ? Math.floor(duration) : 0,
+      updatedAt: Date.now(),
+      size: item.size,
+      mtime: item.mtime,
+      ext: item.ext,
+    };
+    // Keep at most 40 most recent videos
+    const entries = Object.values(map).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 40);
+    const trimmed: Record<string, WatchMeta> = {};
+    for (const e of entries) trimmed[e.path] = e;
+    localStorage.setItem(WATCH_META_KEY, JSON.stringify(trimmed));
+  } catch {
+    /* ignore storage quota */
+  }
+}
+
+function removeWatchProgress(filePath: string) {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.removeItem(`share-vid-pos:${filePath}`);
+    const map = loadWatchMap();
+    if (filePath in map) {
+      delete map[filePath];
+      localStorage.setItem(WATCH_META_KEY, JSON.stringify(map));
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function fmtTime(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  const p = (n: number) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${p(m)}:${p(r)}` : `${m}:${p(r)}`;
 }
 
 interface UploadItem {
@@ -90,6 +183,12 @@ const fileUrl = (p: string, download = false) =>
 
 const thumbUrl = (p: string) =>
   `/api/share/thumb?path=${encodeURIComponent(p)}`;
+
+const playlistUrl = (p: string) =>
+  `/api/share/playlist?path=${encodeURIComponent(p)}`;
+
+const subtitleUrl = (p: string) =>
+  `/api/share/subtitle?path=${encodeURIComponent(p)}`;
 
 function buildVlcUrl(signedAbsUrl: string): string {
   if (typeof navigator !== "undefined") {
@@ -146,7 +245,7 @@ function fmtDate(ms: number): string {
 }
 
 function isMedia(k: Kind) {
-  return k === "image" || k === "video" || k === "audio";
+  return k === "image" || k === "video" || k === "audio" || k === "text";
 }
 
 /** Mount children only once scrolled near viewport (keeps big grids light). */
@@ -194,7 +293,7 @@ function KindIcon({ kind, size = 28 }: { kind: Kind; size?: number }) {
 
 /* ---------------- Thumbnail ---------------- */
 
-function Thumb({ e, compact }: { e: Entry; compact?: boolean }) {
+function Thumb({ e, compact, progress }: { e: Entry; compact?: boolean; progress?: number }) {
   const [failed, setFailed] = useState(false);
   const icon = (
     <div
@@ -258,6 +357,14 @@ function Thumb({ e, compact }: { e: Entry; compact?: boolean }) {
                 {e.ext}
               </span>
             )}
+            {typeof progress === "number" && progress > 0.01 && progress < 0.98 && (
+              <div className="absolute inset-x-0 bottom-0 h-1.5 bg-black/80 border-t border-black">
+                <div
+                  className="h-full bg-[#ffe17c]"
+                  style={{ width: `${Math.min(100, Math.max(4, Math.round(progress * 100)))}%` }}
+                />
+              </div>
+            )}
           </>
         )}
       </InView>
@@ -278,13 +385,19 @@ export default function SharePage() {
 
   const [filter, setFilter] = useState<Filter>("all");
   const [sort, setSort] = useState<Sort>("date");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [query, setQuery] = useState("");
+  const [globalSearch, setGlobalSearch] = useState(false);
+  const [searchData, setSearchData] = useState<Listing | null>(null);
+  const [searching, setSearching] = useState(false);
   const [view, setView] = useState<"grid" | "list">("grid");
 
   const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
 
   const [viewerIdx, setViewerIdx] = useState<number | null>(null);
+  const [directViewerEntry, setDirectViewerEntry] = useState<Entry | null>(null);
+  const [watchMap, setWatchMap] = useState<Record<string, WatchMeta>>({});
   const [uploads, setUploads] = useState<UploadItem[]>([]);
   const [dragOver, setDragOver] = useState(false);
 
@@ -293,7 +406,19 @@ export default function SharePage() {
   const [renameTarget, setRenameTarget] = useState<Entry | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [deleteTargets, setDeleteTargets] = useState<Entry[] | null>(null);
+  const [moveTargets, setMoveTargets] = useState<Entry[] | null>(null);
+  const [folderChoices, setFolderChoices] = useState<FolderChoice[]>([]);
+  const [moveDest, setMoveDest] = useState("");
+  const [foldersLoading, setFoldersLoading] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  const refreshWatchMap = useCallback(() => {
+    setWatchMap(loadWatchMap());
+  }, []);
+
+  useEffect(() => {
+    refreshWatchMap();
+  }, [refreshWatchMap]);
 
   const fileInput = useRef<HTMLInputElement>(null);
   const cameraInput = useRef<HTMLInputElement>(null);
@@ -364,40 +489,91 @@ export default function SharePage() {
     load(path);
     setSelected(new Set());
     setSelectMode(false);
+    setSearchData(null);
   }, [path, load]);
+
+  /* ---- global recursive search (debounced) ---- */
+  useEffect(() => {
+    const q = query.trim();
+    if (!globalSearch || !q) {
+      setSearchData(null);
+      setSearching(false);
+      return;
+    }
+    let alive = true;
+    setSearching(true);
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(
+          `/api/share?path=${encodeURIComponent(path)}&search=${encodeURIComponent(q)}`,
+          { cache: "no-store" }
+        );
+        const json = await res.json();
+        if (alive && res.ok) setSearchData(json);
+      } catch {
+        /* ignore */
+      } finally {
+        if (alive) setSearching(false);
+      }
+    }, 280);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [globalSearch, query, path]);
+
+  const activeData = globalSearch && query.trim() && searchData ? searchData : data;
 
   /* ---- derived list ---- */
   const visible = useMemo(() => {
-    if (!data) return [];
+    if (!activeData) return [];
     const q = query.trim().toLowerCase();
-    let list = data.entries.filter((e) => {
-      if (q && !e.name.toLowerCase().includes(q)) return false;
+    const isServerSearch = Boolean(activeData.searchMode);
+    let list = activeData.entries.filter((e) => {
+      if (!isServerSearch && q && !e.name.toLowerCase().includes(q)) return false;
       if (e.kind === "folder") return filter === "all";
       if (filter === "image") return e.kind === "image";
       if (filter === "video") return e.kind === "video";
       if (filter === "other") return e.kind !== "image" && e.kind !== "video";
       return true;
     });
+    const dirMul = sortDir === "asc" ? 1 : -1;
     list = [...list].sort((a, b) => {
       if (a.kind === "folder" && b.kind !== "folder") return -1;
       if (a.kind !== "folder" && b.kind === "folder") return 1;
-      if (sort === "name") return a.name.localeCompare(b.name, undefined, { numeric: true });
-      if (sort === "size") return b.size - a.size;
-      return b.mtime - a.mtime;
+      if (sort === "name") return a.name.localeCompare(b.name, undefined, { numeric: true }) * dirMul;
+      if (sort === "size") return (a.size - b.size) * dirMul;
+      return (a.mtime - b.mtime) * dirMul;
     });
     return list;
-  }, [data, filter, sort, query]);
+  }, [activeData, filter, sort, sortDir, query]);
 
   const mediaList = useMemo(() => visible.filter((e) => isMedia(e.kind)), [visible]);
 
   const counts = useMemo(() => {
     const c = { image: 0, video: 0 };
-    data?.entries.forEach((e) => {
+    activeData?.entries.forEach((e) => {
       if (e.kind === "image") c.image++;
       if (e.kind === "video") c.video++;
     });
     return c;
-  }, [data]);
+  }, [activeData]);
+
+  const recentWatches = useMemo(() => {
+    return Object.values(watchMap)
+      .filter((w) => w.pos >= 5 && (!w.duration || w.pos / w.duration < 0.96))
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, 8);
+  }, [watchMap]);
+
+  const handleSortClick = (next: Sort) => {
+    if (sort === next) {
+      setSortDir((d) => (d === "asc" ? "desc" : "asc"));
+    } else {
+      setSort(next);
+      setSortDir(next === "name" ? "asc" : "desc");
+    }
+  };
 
   const crumbs = useMemo(() => {
     const segs = path ? path.split("/") : [];
@@ -576,7 +752,8 @@ export default function SharePage() {
       await post({ action: "rename", path: renameTarget.path, name: renameValue });
       setRenameTarget(null);
       setViewerIdx(null);
-      toast.success("Renamed");
+      setDirectViewerEntry(null);
+      toast.success("已重新命名");
       load(path, true);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Failed");
@@ -590,14 +767,61 @@ export default function SharePage() {
     setBusy(true);
     try {
       await post({ action: "delete", paths: deleteTargets.map((t) => t.path) });
-      toast.success(`Deleted ${deleteTargets.length}`);
+      for (const t of deleteTargets) removeWatchProgress(t.path);
+      refreshWatchMap();
+      toast.success(`已刪除 ${deleteTargets.length} 項`);
       setDeleteTargets(null);
       setSelected(new Set());
       setSelectMode(false);
       setViewerIdx(null);
+      setDirectViewerEntry(null);
       load(path, true);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openMoveModal = async (entries: Entry[]) => {
+    if (!entries.length) return;
+    setMoveTargets(entries);
+    setMoveDest(path);
+    setFoldersLoading(true);
+    try {
+      const res = await fetch("/api/share?foldersOnly=1", { cache: "no-store" });
+      const json = await res.json();
+      if (res.ok && Array.isArray(json.folders)) {
+        setFolderChoices(json.folders);
+      } else {
+        setFolderChoices([{ path: "", name: data?.root ?? "Share", depth: 0 }]);
+      }
+    } catch {
+      setFolderChoices([{ path: "", name: data?.root ?? "Share", depth: 0 }]);
+    } finally {
+      setFoldersLoading(false);
+    }
+  };
+
+  const doMove = async () => {
+    if (!moveTargets || !moveTargets.length) return;
+    setBusy(true);
+    try {
+      const res = await post({
+        action: "move",
+        paths: moveTargets.map((t) => t.path),
+        destDir: moveDest,
+      });
+      const movedCount = typeof res.moved === "number" ? res.moved : moveTargets.length;
+      toast.success(movedCount > 0 ? `已移動 ${movedCount} 個項目` : "項目已在該資料夾內");
+      setMoveTargets(null);
+      setSelected(new Set());
+      setSelectMode(false);
+      setViewerIdx(null);
+      setDirectViewerEntry(null);
+      load(path, true);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Move failed");
     } finally {
       setBusy(false);
     }
@@ -619,6 +843,7 @@ export default function SharePage() {
       return;
     }
     if (isMedia(e.kind)) {
+      setDirectViewerEntry(null);
       setViewerIdx(mediaList.findIndex((m) => m.path === e.path));
       return;
     }
@@ -664,7 +889,9 @@ export default function SharePage() {
   }
 
   const uploadingCount = uploads.filter((u) => u.status === "uploading" || u.status === "queued").length;
-  const viewer = viewerIdx !== null && viewerIdx >= 0 ? mediaList[viewerIdx] : null;
+  const viewer = directViewerEntry ?? (viewerIdx !== null && viewerIdx >= 0 ? mediaList[viewerIdx] : null);
+  const viewerTotal = directViewerEntry ? 1 : mediaList.length;
+  const viewerIndex = directViewerEntry ? 0 : (viewerIdx ?? 0);
 
   return (
     <div
@@ -740,33 +967,174 @@ export default function SharePage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono font-bold text-[var(--color-text-secondary)]">
-            <span>{data?.stats.folders ?? 0} 資料夾</span>
+            <span>{activeData?.stats.folders ?? 0} 資料夾</span>
             <span>·</span>
-            <span>{data?.stats.files ?? 0} 檔案</span>
+            <span>{activeData?.stats.files ?? 0} 檔案</span>
             <span>·</span>
-            <span>{fmtSize(data?.stats.bytes ?? 0)}</span>
-            <button
-              type="button"
-              onClick={() => load(path)}
-              className="ml-auto inline-flex items-center gap-1 px-2 py-1 rounded-md border-2 border-black bg-white text-black"
-            >
-              <RefreshCw size={12} className={cn(loading && "animate-spin")} /> 重新整理
-            </button>
+            <span>{fmtSize(activeData?.stats.bytes ?? 0)}</span>
+            {typeof data?.diskFreeBytes === "number" && (
+              <>
+                <span>·</span>
+                <span
+                  className={cn(
+                    "inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-black text-[10px] font-extrabold",
+                    data.diskFreeBytes < 10 * 1024 * 1024 * 1024
+                      ? "bg-[#ff5f57] text-black"
+                      : "bg-[#b7c6c2] text-black"
+                  )}
+                  title={
+                    data.diskTotalBytes
+                      ? `磁碟總容量 ${fmtSize(data.diskTotalBytes)}`
+                      : undefined
+                  }
+                >
+                  <HardDrive size={10} /> 可用 {fmtSize(data.diskFreeBytes)}
+                </span>
+              </>
+            )}
+            <div className="ml-auto flex items-center gap-1.5">
+              {!activeData?.searchMode && counts.video >= 1 && (
+                <a
+                  href={playlistUrl(path)}
+                  download
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border-2 border-black bg-[#171e19] text-[#ffe17c] text-[11px] font-extrabold shadow-[2px_2px_0px_0px_#000] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none"
+                  title="下載整個資料夾的 VLC 連播清單 (.m3u，6 小時有效)"
+                >
+                  <ListVideo size={12} /> VLC 連播 ({counts.video})
+                </a>
+              )}
+              <button
+                type="button"
+                onClick={() => load(path)}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border-2 border-black bg-white text-black"
+              >
+                <RefreshCw size={12} className={cn(loading && "animate-spin")} /> 重新整理
+              </button>
+            </div>
           </div>
         </div>
+
+        {/* Continue Watching Strip */}
+        {recentWatches.length > 0 && !query.trim() && (
+          <div className="rounded-2xl border-2 border-black bg-[var(--color-surface-secondary)] shadow-[4px_4px_0px_0px_#000] p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="inline-flex items-center gap-1.5 text-xs font-extrabold text-[var(--color-text-primary)]">
+                <Clock size={14} strokeWidth={2.5} /> 繼續觀看
+                <span className="font-mono text-[10px] px-1.5 py-0.5 rounded border border-black bg-[#ffe17c] text-black">
+                  {recentWatches.length}
+                </span>
+              </div>
+              <span className="text-[10px] font-mono text-[var(--color-text-muted)]">
+                自動記憶本機進度
+              </span>
+            </div>
+            <div className="flex items-stretch gap-2.5 overflow-x-auto scrollbar-none pb-1">
+              {recentWatches.map((w) => {
+                const ratio = w.duration > 0 ? Math.min(0.99, w.pos / w.duration) : 0.15;
+                const entryObj: Entry = {
+                  name: w.name,
+                  path: w.path,
+                  kind: "video",
+                  ext: w.ext || "mp4",
+                  size: w.size || 0,
+                  mtime: w.mtime || w.updatedAt,
+                };
+                return (
+                  <div
+                    key={w.path}
+                    className="relative shrink-0 w-44 sm:w-52 rounded-xl border-2 border-black bg-[var(--color-surface)] overflow-hidden shadow-[3px_3px_0px_0px_#000] flex flex-col"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setViewerIdx(null);
+                        setDirectViewerEntry(entryObj);
+                      }}
+                      className="block w-full text-left"
+                    >
+                      <div className="aspect-video w-full border-b-2 border-black overflow-hidden">
+                        <Thumb e={entryObj} compact progress={ratio} />
+                      </div>
+                      <div className="px-2 py-1.5 min-w-0">
+                        <div className="text-[11px] font-extrabold truncate text-[var(--color-text-primary)]">
+                          {w.name}
+                        </div>
+                        <div className="text-[10px] font-mono font-bold text-[var(--color-text-muted)] mt-0.5">
+                          {fmtTime(w.pos)}
+                          {w.duration > 0 ? ` / ${fmtTime(w.duration)}` : ""}
+                        </div>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        openInVlc(entryObj);
+                      }}
+                      disabled={vlcOpeningPath === w.path}
+                      className="absolute bottom-[46px] right-1.5 z-10 inline-flex items-center gap-0.5 rounded-md border border-black bg-[#171e19]/95 px-1.5 py-0.5 text-[9px] font-extrabold text-[#ffe17c]"
+                      title="用 VLC 開啟"
+                    >
+                      <Play size={8} fill="currentColor" /> VLC
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        removeWatchProgress(w.path);
+                        refreshWatchMap();
+                      }}
+                      aria-label={`Remove ${w.name} from continue watching`}
+                      className="absolute top-1.5 left-1.5 z-10 w-5 h-5 rounded-md border border-black bg-black/80 text-white flex items-center justify-center hover:bg-[#ff5f57] hover:text-black"
+                      title="從繼續觀看移除"
+                    >
+                      <X size={11} strokeWidth={2.5} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Toolbar */}
         <div className="space-y-2.5">
           <div className="flex items-center gap-2">
-            <div className="relative flex-1">
-              <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--color-text-muted)]" />
+            <div className="relative flex-1 min-w-0">
+              {searching ? (
+                <Loader2 size={15} className="absolute left-3 top-1/2 -translate-y-1/2 animate-spin text-black" />
+              ) : (
+                <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--color-text-muted)]" />
+              )}
               <input
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜尋檔名…"
-                className="w-full pl-9 pr-3 py-2 rounded-xl border-2 border-black bg-[var(--color-surface)] text-base sm:text-sm font-medium shadow-[3px_3px_0px_0px_#000] min-h-[44px] focus:outline-none focus:bg-[#ffe17c]/20"
+                placeholder={globalSearch ? "遞迴搜尋子資料夾檔名…" : "搜尋本層檔名…"}
+                className="w-full pl-9 pr-8 py-2 rounded-xl border-2 border-black bg-[var(--color-surface)] text-base sm:text-sm font-medium shadow-[3px_3px_0px_0px_#000] min-h-[44px] focus:outline-none focus:bg-[#ffe17c]/20"
               />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery("")}
+                  aria-label="Clear search"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--color-text-muted)] hover:text-black"
+                >
+                  <X size={15} />
+                </button>
+              )}
             </div>
+            <button
+              type="button"
+              onClick={() => setGlobalSearch((v) => !v)}
+              title={globalSearch ? "目前為遞迴搜尋所有子資料夾，點擊切回本層" : "點擊切換為遞迴搜尋所有子資料夾"}
+              className={cn(
+                "shrink-0 h-11 px-2.5 sm:px-3 rounded-xl border-2 border-black shadow-[3px_3px_0px_0px_#000] inline-flex items-center gap-1 text-xs font-extrabold whitespace-nowrap active:translate-x-[3px] active:translate-y-[3px] active:shadow-none",
+                globalSearch ? "bg-[#ffe17c] text-black" : "bg-white text-black"
+              )}
+            >
+              <Globe size={14} />
+              <span>{globalSearch ? "全層" : "本層"}</span>
+            </button>
             <button
               type="button"
               onClick={() => setView(view === "grid" ? "list" : "grid")}
@@ -817,7 +1185,7 @@ export default function SharePage() {
             <span className="w-px h-6 bg-black/30 shrink-0" />
             {(
               [
-                ["date", "最新"],
+                ["date", "時間"],
                 ["name", "名稱"],
                 ["size", "大小"],
               ] as [Sort, string][]
@@ -825,15 +1193,16 @@ export default function SharePage() {
               <button
                 key={k}
                 type="button"
-                onClick={() => setSort(k)}
+                onClick={() => handleSortClick(k)}
                 className={cn(
-                  "shrink-0 px-3 py-1.5 rounded-xl border-2 text-xs font-bold min-h-[38px]",
+                  "shrink-0 px-3 py-1.5 rounded-xl border-2 text-xs font-bold min-h-[38px] inline-flex items-center gap-1",
                   sort === k
                     ? "bg-black text-[#ffe17c] border-black"
                     : "bg-transparent text-[var(--color-text-secondary)] border-transparent hover:border-black"
                 )}
               >
                 {label}
+                {sort === k && (sortDir === "asc" ? <ArrowUp size={12} /> : <ArrowDown size={12} />)}
               </button>
             ))}
           </div>
@@ -854,6 +1223,14 @@ export default function SharePage() {
                 }
               >
                 {selected.size === visible.length ? "取消全選" : "全選"}
+              </button>
+              <button
+                type="button"
+                disabled={selected.size === 0}
+                onClick={() => openMoveModal(visible.filter((v) => selected.has(v.path)))}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#ffe17c] text-black border-2 border-black text-xs font-extrabold disabled:opacity-40"
+              >
+                <FolderInput size={13} /> 移動
               </button>
               <button
                 type="button"
@@ -893,6 +1270,8 @@ export default function SharePage() {
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3">
             {visible.map((e) => {
               const sel = selected.has(e.path);
+              const wm = e.kind === "video" ? watchMap[e.path] : undefined;
+              const prog = wm && wm.duration > 0 ? wm.pos / wm.duration : undefined;
               return (
                 <div
                   key={e.path}
@@ -904,13 +1283,18 @@ export default function SharePage() {
                 >
                   <button type="button" onClick={() => openEntry(e)} className="block w-full text-left">
                     <div className="aspect-square w-full border-b-2 border-black overflow-hidden">
-                      <Thumb e={e} />
+                      <Thumb e={e} progress={prog} />
                     </div>
                     <div className="px-2.5 py-2 min-w-0">
                       <div className="text-xs font-extrabold truncate text-[var(--color-text-primary)]">{e.name}</div>
                       <div className="text-[10px] font-mono font-bold text-[var(--color-text-muted)] mt-0.5 truncate">
                         {e.kind === "folder" ? "資料夾" : fmtSize(e.size)}
                       </div>
+                      {activeData?.searchMode && e.parentDir !== undefined && (
+                        <div className="text-[9px] font-mono font-bold text-black bg-[#ffe17c]/70 border border-black rounded px-1 py-0.5 mt-1 truncate">
+                          📁 {e.parentDir || data?.root || "根目錄"}
+                        </div>
+                      )}
                     </div>
                   </button>
                   {!selectMode && e.kind === "video" && (
@@ -951,17 +1335,24 @@ export default function SharePage() {
           <div className="rounded-2xl border-2 border-black bg-[var(--color-surface-secondary)] shadow-[4px_4px_0px_0px_#000] divide-y-2 divide-black/15 overflow-hidden">
             {visible.map((e) => {
               const sel = selected.has(e.path);
+              const wm = e.kind === "video" ? watchMap[e.path] : undefined;
+              const prog = wm && wm.duration > 0 ? wm.pos / wm.duration : undefined;
               return (
                 <div key={e.path} className={cn("flex items-center gap-3 p-2.5 sm:p-3", sel && "bg-[#ffe17c]/40")}>
                   <button type="button" onClick={() => openEntry(e)} className="flex items-center gap-3 flex-1 min-w-0 text-left">
                     <div className="w-12 h-12 rounded-lg border-2 border-black overflow-hidden shrink-0">
-                      <Thumb e={e} compact />
+                      <Thumb e={e} compact progress={prog} />
                     </div>
                     <div className="min-w-0">
                       <div className="text-sm font-extrabold truncate">{e.name}</div>
                       <div className="text-[11px] font-mono font-bold text-[var(--color-text-muted)] truncate">
                         {e.kind === "folder" ? "資料夾" : fmtSize(e.size)} · {fmtDate(e.mtime)}
                       </div>
+                      {activeData?.searchMode && e.parentDir !== undefined && (
+                        <div className="inline-block text-[10px] font-mono font-bold text-black bg-[#ffe17c]/75 border border-black rounded px-1.5 py-0.5 mt-0.5 max-w-full truncate">
+                          📁 {e.parentDir || data?.root || "根目錄"}
+                        </div>
+                      )}
                     </div>
                   </button>
                   {selectMode ? (
@@ -992,6 +1383,15 @@ export default function SharePage() {
                           VLC
                         </button>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => openMoveModal([e])}
+                        className="w-9 h-9 rounded-lg bg-[#ffe17c] text-black border-2 border-black flex items-center justify-center"
+                        title="移動至其他資料夾"
+                        aria-label="Move"
+                      >
+                        <FolderInput size={14} />
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
@@ -1118,19 +1518,28 @@ export default function SharePage() {
       )}
 
       {/* Lightbox viewer */}
-      {viewer && viewerIdx !== null && (
+      {viewer && (
         <Viewer
           item={viewer}
-          index={viewerIdx}
-          total={mediaList.length}
-          onClose={() => setViewerIdx(null)}
-          onPrev={() => setViewerIdx((i) => (i === null ? i : (i - 1 + mediaList.length) % mediaList.length))}
-          onNext={() => setViewerIdx((i) => (i === null ? i : (i + 1) % mediaList.length))}
+          index={viewerIndex}
+          total={viewerTotal}
+          onClose={() => {
+            setViewerIdx(null);
+            setDirectViewerEntry(null);
+          }}
+          onPrev={() =>
+            setViewerIdx((i) => (i === null ? i : (i - 1 + mediaList.length) % mediaList.length))
+          }
+          onNext={() =>
+            setViewerIdx((i) => (i === null ? i : (i + 1) % mediaList.length))
+          }
           onDelete={() => setDeleteTargets([viewer])}
           onRename={() => {
             setRenameTarget(viewer);
             setRenameValue(viewer.name);
           }}
+          onMove={() => openMoveModal([viewer])}
+          onWatchProgressChange={refreshWatchMap}
         />
       )}
 
@@ -1165,6 +1574,67 @@ export default function SharePage() {
         </form>
       </Modal>
 
+      <Modal open={!!moveTargets} onClose={() => setMoveTargets(null)} title="移動至資料夾" size="sm">
+        <div className="space-y-3">
+          <p className="text-xs font-bold text-[var(--color-text-secondary)]">
+            {moveTargets && moveTargets.length === 1
+              ? `將「${moveTargets[0].name}」移動到：`
+              : `將已選的 ${moveTargets?.length ?? 0} 個項目移動到：`}
+          </p>
+          <div className="max-h-64 overflow-y-auto rounded-xl border-2 border-black divide-y divide-black/15 bg-[var(--color-surface)]">
+            {foldersLoading ? (
+              <div className="p-6 flex items-center justify-center gap-2 text-xs font-bold">
+                <Loader2 size={15} className="animate-spin" /> 載入資料夾清單…
+              </div>
+            ) : (
+              folderChoices.map((fc) => {
+                const blocked = Boolean(
+                  moveTargets?.some(
+                    (t) =>
+                      t.kind === "folder" &&
+                      (fc.path === t.path || fc.path.startsWith(t.path + "/"))
+                  )
+                );
+                const active = moveDest === fc.path;
+                return (
+                  <button
+                    key={fc.path || "__root__"}
+                    type="button"
+                    disabled={blocked}
+                    onClick={() => setMoveDest(fc.path)}
+                    style={{ paddingLeft: `${12 + fc.depth * 14}px` }}
+                    className={cn(
+                      "w-full pr-3 py-2.5 text-left text-xs font-extrabold flex items-center gap-2 transition-colors disabled:opacity-35 disabled:cursor-not-allowed",
+                      active
+                        ? "bg-[#ffe17c] text-black"
+                        : "hover:bg-[#b7c6c2]/40 text-[var(--color-text-primary)]"
+                    )}
+                  >
+                    <Folder size={14} className="shrink-0" />
+                    <span className="truncate">{fc.depth === 0 ? `${fc.name}（根目錄）` : fc.name}</span>
+                    {fc.path === path && (
+                      <span className="ml-auto shrink-0 text-[10px] font-mono px-1.5 py-0.5 rounded border border-black bg-white text-black">
+                        目前
+                      </span>
+                    )}
+                  </button>
+                );
+              })
+            )}
+          </div>
+          <Button
+            type="button"
+            variant="primary"
+            className="w-full"
+            loading={busy}
+            disabled={foldersLoading}
+            onClick={doMove}
+          >
+            <FolderInput size={15} /> 確認移動
+          </Button>
+        </div>
+      </Modal>
+
       <ConfirmDialog
         open={!!deleteTargets}
         onClose={() => setDeleteTargets(null)}
@@ -1195,6 +1665,8 @@ function Viewer({
   onNext,
   onDelete,
   onRename,
+  onMove,
+  onWatchProgressChange,
 }: {
   item: Entry;
   index: number;
@@ -1204,9 +1676,15 @@ function Viewer({
   onNext: () => void;
   onDelete: () => void;
   onRename: () => void;
+  onMove: () => void;
+  onWatchProgressChange: () => void;
 }) {
   const touch = useRef<{ x: number; y: number } | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const lastTapRef = useRef<{ time: number; side: "left" | "right" } | null>(null);
+  const lastSavedSecRef = useRef<number>(-10);
+  const hudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const [videoErr, setVideoErr] = useState<string | null>(null);
   const [videoBuffering, setVideoBuffering] = useState(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
@@ -1216,8 +1694,40 @@ function Viewer({
   const [signedToken, setSignedToken] = useState<string | null>(null);
   const [vlcLaunching, setVlcLaunching] = useState(false);
 
+  // Feature 5: Sidecar subtitles
+  const [subTrackUrl, setSubTrackUrl] = useState<string | null>(null);
+  const [subVisible, setSubVisible] = useState(true);
+
+  // Feature 7: Auto-next video & double-tap seek HUD
+  const [autoNext, setAutoNext] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      return localStorage.getItem("share-autonext") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [seekHud, setSeekHud] = useState<{ side: "left" | "right"; label: string; key: number } | null>(null);
+
+  // Feature 8: Inline text / code reader
+  const [textContent, setTextContent] = useState<string | null>(null);
+  const [textLoading, setTextLoading] = useState(false);
+  const [textTruncated, setTextTruncated] = useState(false);
+  const [textErr, setTextErr] = useState<string | null>(null);
+  const [copiedText, setCopiedText] = useState(false);
+  const [wrapText, setWrapText] = useState(true);
+
   const posKey = `share-vid-pos:${item.path}`;
 
+  useEffect(() => {
+    try {
+      localStorage.setItem("share-autonext", autoNext ? "1" : "0");
+    } catch {
+      /* ignore */
+    }
+  }, [autoNext]);
+
+  // Reset per-item state + sign stream token + probe sidecar subtitle + load inline text
   useEffect(() => {
     setVideoErr(null);
     setVideoBuffering(item.kind === "video");
@@ -1226,25 +1736,82 @@ function Viewer({
     setMoreOpen(false);
     setCopiedUrl(false);
     setSignedToken(null);
+    setSubTrackUrl(null);
+    setSubVisible(true);
+    setSeekHud(null);
+    setTextContent(null);
+    setTextTruncated(false);
+    setTextErr(null);
+    setCopiedText(false);
+    lastSavedSecRef.current = -10;
+
+    let alive = true;
+    let createdBlobUrl: string | null = null;
+
     if (item.kind === "video" || item.kind === "audio") {
-      let alive = true;
       fetch(`/api/share/sign?path=${encodeURIComponent(item.path)}`, { cache: "no-store" })
         .then((r) => (r.ok ? r.json() : null))
         .then((j) => {
           if (alive && j?.ok && j.token) setSignedToken(j.token);
         })
         .catch(() => {});
-      return () => {
-        alive = false;
-      };
     }
-  }, [item.path, item.kind]);
+
+    if (item.kind === "video") {
+      fetch(subtitleUrl(item.path), { cache: "no-store" })
+        .then(async (r) => {
+          if (!alive || r.status !== 200) return;
+          const vtt = await r.text();
+          if (!alive || !vtt.trim()) return;
+          createdBlobUrl = URL.createObjectURL(new Blob([vtt], { type: "text/vtt" }));
+          setSubTrackUrl(createdBlobUrl);
+        })
+        .catch(() => {});
+    }
+
+    if (item.kind === "text") {
+      setTextLoading(true);
+      const maxPreview = 512 * 1024;
+      const truncated = item.size > maxPreview;
+      setTextTruncated(truncated);
+      fetch(fileUrl(item.path), {
+        cache: "no-store",
+        headers: truncated ? { Range: `bytes=0-${maxPreview - 1}` } : undefined,
+      })
+        .then(async (r) => {
+          if (!r.ok && r.status !== 206) throw new Error(`HTTP ${r.status}`);
+          const txt = await r.text();
+          if (alive) setTextContent(txt);
+        })
+        .catch((err) => {
+          if (alive) setTextErr(err instanceof Error ? err.message : "無法載入文字內容");
+        })
+        .finally(() => {
+          if (alive) setTextLoading(false);
+        });
+    }
+
+    return () => {
+      alive = false;
+      if (createdBlobUrl) URL.revokeObjectURL(createdBlobUrl);
+      if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
+    };
+  }, [item.path, item.kind, item.size]);
+
+  // Sync textTrack mode when user toggles CC button
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v || !v.textTracks || v.textTracks.length === 0) return;
+    for (let i = 0; i < v.textTracks.length; i++) {
+      v.textTracks[i].mode = subVisible ? "showing" : "hidden";
+    }
+  }, [subVisible, subTrackUrl]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
-      if (e.key === "ArrowLeft") onPrev();
-      if (e.key === "ArrowRight") onNext();
+      if (total > 1 && e.key === "ArrowLeft") onPrev();
+      if (total > 1 && e.key === "ArrowRight") onNext();
     };
     document.addEventListener("keydown", onKey);
     const prev = document.body.style.overflow;
@@ -1253,7 +1820,23 @@ function Viewer({
       document.removeEventListener("keydown", onKey);
       document.body.style.overflow = prev;
     };
-  }, [onClose, onPrev, onNext]);
+  }, [onClose, onPrev, onNext, total]);
+
+  const persistVideoProgress = (v: HTMLVideoElement | null, force = false) => {
+    if (!v || item.kind !== "video") return;
+    const t = v.currentTime;
+    const d = v.duration;
+    if (!Number.isFinite(t) || t < 3) return;
+    if (!force && Math.abs(t - lastSavedSecRef.current) < 3) return;
+    lastSavedSecRef.current = t;
+    try {
+      localStorage.setItem(posKey, String(Math.floor(t)));
+    } catch {
+      /* ignore */
+    }
+    saveWatchProgress(item, t, d);
+    onWatchProgressChange();
+  };
 
   const absSignedUrl =
     typeof window !== "undefined"
@@ -1299,10 +1882,41 @@ function Viewer({
     });
   };
 
-  const skipVideo = (deltaSec: number) => {
+  const triggerSeekHud = (side: "left" | "right", label: string) => {
+    setSeekHud({ side, label, key: Date.now() });
+    if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
+    hudTimerRef.current = setTimeout(() => setSeekHud(null), 650);
+  };
+
+  const skipVideo = (deltaSec: number, showHud = false) => {
     const v = videoRef.current;
     if (!v) return;
     v.currentTime = Math.max(0, Math.min(v.duration || 1e9, v.currentTime + deltaSec));
+    if (showHud) {
+      triggerSeekHud(deltaSec < 0 ? "left" : "right", deltaSec < 0 ? "« -10s" : "+10s »");
+    }
+  };
+
+  const handleVideoStageTouchEnd = (e: TouchEvent<HTMLDivElement>) => {
+    const t = e.changedTouches[0];
+    if (!t) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    // Ignore bottom 64px where native video controls live
+    if (t.clientY > rect.bottom - 64) return;
+    const relX = (t.clientX - rect.left) / Math.max(1, rect.width);
+    const side: "left" | "right" | null = relX < 0.32 ? "left" : relX > 0.68 ? "right" : null;
+    if (!side) {
+      lastTapRef.current = null;
+      return;
+    }
+    const now = Date.now();
+    const prev = lastTapRef.current;
+    if (prev && prev.side === side && now - prev.time < 320) {
+      lastTapRef.current = null;
+      skipVideo(side === "left" ? -10 : 10, true);
+    } else {
+      lastTapRef.current = { time: now, side };
+    }
   };
 
   const cycleSpeed = () => {
@@ -1316,15 +1930,15 @@ function Viewer({
     <div
       className="fixed inset-x-0 top-0 z-[120] w-full h-[100dvh] max-h-[100dvh] bg-black flex flex-col overflow-hidden"
       onTouchStart={(e) => {
-        // Disable horizontal swipe-to-switch on videos (prevents accidental skip while scrubbing!) or zoomed images
-        if (item.kind === "video" || zoomed) return;
+        // Disable horizontal swipe-to-switch on videos, text readers, or zoomed images
+        if (item.kind === "video" || item.kind === "text" || zoomed) return;
         const t = e.touches[0];
         touch.current = { x: t.clientX, y: t.clientY };
       }}
       onTouchEnd={(e) => {
         const s = touch.current;
         touch.current = null;
-        if (!s || item.kind === "video" || zoomed) return;
+        if (!s || item.kind === "video" || item.kind === "text" || zoomed || total <= 1) return;
         const t = e.changedTouches[0];
         const dx = t.clientX - s.x;
         const dy = t.clientY - s.y;
@@ -1358,7 +1972,10 @@ function Viewer({
           )}
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => {
+              persistVideoProgress(videoRef.current, true);
+              onClose();
+            }}
             className="w-10 h-10 rounded-lg bg-black text-[#ffe17c] border-2 border-black flex items-center justify-center"
             aria-label="Close"
           >
@@ -1433,13 +2050,27 @@ function Viewer({
               </div>
             </div>
           ) : (
-            <div className="relative w-full h-full min-h-0 min-w-0 flex items-center justify-center overflow-hidden">
+            <div
+              onTouchEnd={handleVideoStageTouchEnd}
+              className="relative w-full h-full min-h-0 min-w-0 flex items-center justify-center overflow-hidden"
+            >
               {videoBuffering && (
                 <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
                   <div className="rounded-xl border-2 border-black bg-[#ffe17c] text-black px-3.5 py-2 text-xs font-extrabold inline-flex items-center gap-2 shadow-[4px_4px_0px_0px_#000]">
                     <Loader2 size={15} className="animate-spin" />
                     影片緩衝中…
                   </div>
+                </div>
+              )}
+              {seekHud && (
+                <div
+                  key={seekHud.key}
+                  className={cn(
+                    "pointer-events-none absolute top-1/2 -translate-y-1/2 z-20 rounded-xl border-2 border-black bg-[#ffe17c] text-black px-4 py-2 font-mono text-sm font-black shadow-[4px_4px_0px_0px_#000]",
+                    seekHud.side === "left" ? "left-6 sm:left-12" : "right-6 sm:right-12"
+                  )}
+                >
+                  {seekHud.label}
                 </div>
               )}
               <video
@@ -1454,7 +2085,8 @@ function Viewer({
                   const v = e.currentTarget;
                   v.playbackRate = playbackRate;
                   try {
-                    const saved = Number(localStorage.getItem(posKey) || 0);
+                    const meta = loadWatchMap()[item.path];
+                    const saved = meta?.pos || Number(localStorage.getItem(posKey) || 0);
                     if (saved > 5 && v.duration && saved < v.duration - 8) {
                       v.currentTime = saved;
                     }
@@ -1465,21 +2097,13 @@ function Viewer({
                 onWaiting={() => setVideoBuffering(true)}
                 onCanPlay={() => setVideoBuffering(false)}
                 onPlaying={() => setVideoBuffering(false)}
-                onTimeUpdate={(e) => {
-                  const t = e.currentTarget.currentTime;
-                  if (Math.floor(t) % 3 === 0) {
-                    try {
-                      localStorage.setItem(posKey, String(Math.floor(t)));
-                    } catch {
-                      /* ignore */
-                    }
-                  }
-                }}
+                onPause={(e) => persistVideoProgress(e.currentTarget, true)}
+                onTimeUpdate={(e) => persistVideoProgress(e.currentTarget, false)}
                 onEnded={() => {
-                  try {
-                    localStorage.removeItem(posKey);
-                  } catch {
-                    /* ignore */
+                  removeWatchProgress(item.path);
+                  onWatchProgressChange();
+                  if (autoNext && total > 1) {
+                    onNext();
                   }
                 }}
                 onError={(e) => {
@@ -1494,9 +2118,81 @@ function Viewer({
                   setVideoErr(codeMap[err?.code || 4] || "無法載入影片");
                 }}
                 className="w-full h-full max-w-full max-h-full object-contain rounded-xl border-2 border-black bg-black"
-              />
+              >
+                {subTrackUrl && (
+                  <track
+                    key={subTrackUrl}
+                    kind="subtitles"
+                    src={subTrackUrl}
+                    srcLang="zh"
+                    label="外掛字幕"
+                    default
+                  />
+                )}
+              </video>
             </div>
           )
+        ) : item.kind === "text" ? (
+          <div className="w-full max-w-4xl h-full max-h-full flex flex-col rounded-2xl border-2 border-black bg-[#0f1411] text-[#e6f0ec] shadow-[6px_6px_0px_0px_#000] overflow-hidden">
+            <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[#1c2620] border-b-2 border-black">
+              <div className="flex items-center gap-2 min-w-0">
+                <FileText size={14} className="text-[#ffe17c] shrink-0" />
+                <span className="font-mono text-xs font-extrabold uppercase px-1.5 py-0.5 rounded border border-black bg-[#ffe17c] text-black">
+                  {item.ext || "TXT"}
+                </span>
+                {textTruncated && (
+                  <span className="text-[10px] font-bold text-[#ffe17c]">
+                    僅預覽前 512 KB（完整請下載）
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setWrapText((w) => !w)}
+                  className={cn(
+                    "h-8 px-2.5 rounded-lg border-2 border-black text-[11px] font-extrabold",
+                    wrapText ? "bg-[#b7c6c2] text-black" : "bg-white text-black"
+                  )}
+                >
+                  {wrapText ? "自動換行 ✓" : "不換行"}
+                </button>
+                <button
+                  type="button"
+                  disabled={textContent === null}
+                  onClick={() => {
+                    if (textContent === null) return;
+                    navigator.clipboard?.writeText(textContent).then(() => {
+                      setCopiedText(true);
+                      setTimeout(() => setCopiedText(false), 2000);
+                    });
+                  }}
+                  className="h-8 px-2.5 rounded-lg border-2 border-black bg-[#ffe17c] text-black inline-flex items-center gap-1 text-[11px] font-extrabold disabled:opacity-50"
+                >
+                  {copiedText ? <Check size={13} /> : <Copy size={13} />}
+                  {copiedText ? "已複製" : "複製全文"}
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 min-h-0 overflow-auto p-3 sm:p-4">
+              {textLoading ? (
+                <div className="h-full flex items-center justify-center gap-2 text-xs font-bold text-[#ffe17c]">
+                  <Loader2 size={16} className="animate-spin" /> 載入檔案內容…
+                </div>
+              ) : textErr ? (
+                <div className="text-xs font-bold text-[#ff5f57]">{textErr}</div>
+              ) : (
+                <pre
+                  className={cn(
+                    "font-mono text-xs sm:text-sm leading-relaxed select-text",
+                    wrapText ? "whitespace-pre-wrap break-words" : "whitespace-pre"
+                  )}
+                >
+                  {textContent}
+                </pre>
+              )}
+            </div>
+          </div>
         ) : (
           <div className="flex flex-col items-center gap-4 p-6">
             <div className="w-24 h-24 rounded-2xl bg-[#b7c6c2] border-2 border-black flex items-center justify-center">
@@ -1528,12 +2224,12 @@ function Viewer({
         )}
       </div>
 
-      {/* Quick Video Controls Strip (±10s, Speed, Direct VLC Launch) */}
+      {/* Quick Video Controls Strip (±10s, Speed, CC Subtitles, Auto-Next, Direct VLC Launch) */}
       {item.kind === "video" && !videoErr && (
         <div className="shrink-0 flex flex-wrap items-center justify-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 sm:py-2 bg-[#222b25] border-t-2 border-black">
           <button
             type="button"
-            onClick={() => skipVideo(-10)}
+            onClick={() => skipVideo(-10, true)}
             className="h-9 px-2.5 sm:px-3 rounded-lg bg-white text-black border-2 border-black inline-flex items-center gap-1 text-xs font-extrabold whitespace-nowrap"
           >
             <RotateCcw size={13} /> -10s
@@ -1547,11 +2243,37 @@ function Viewer({
           </button>
           <button
             type="button"
-            onClick={() => skipVideo(10)}
+            onClick={() => skipVideo(10, true)}
             className="h-9 px-2.5 sm:px-3 rounded-lg bg-white text-black border-2 border-black inline-flex items-center gap-1 text-xs font-extrabold whitespace-nowrap"
           >
             +10s <RotateCw size={13} />
           </button>
+          {subTrackUrl && (
+            <button
+              type="button"
+              onClick={() => setSubVisible((s) => !s)}
+              className={cn(
+                "h-9 px-2.5 rounded-lg border-2 border-black inline-flex items-center gap-1 text-xs font-extrabold whitespace-nowrap",
+                subVisible ? "bg-[#ffe17c] text-black" : "bg-[#171e19] text-white/75"
+              )}
+              title="切換外掛字幕顯示"
+            >
+              <Subtitles size={13} /> CC {subVisible ? "✓" : "關"}
+            </button>
+          )}
+          {total > 1 && (
+            <button
+              type="button"
+              onClick={() => setAutoNext((a) => !a)}
+              className={cn(
+                "h-9 px-2.5 rounded-lg border-2 border-black inline-flex items-center gap-1 text-xs font-extrabold whitespace-nowrap",
+                autoNext ? "bg-[#b7c6c2] text-black" : "bg-[#171e19] text-white/80"
+              )}
+              title="播完自動切換下一部"
+            >
+              <SkipForward size={13} /> 連播 {autoNext ? "ON" : "OFF"}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => handleOpenVlc(false)}
@@ -1600,7 +2322,14 @@ function Viewer({
           <Download size={15} /> 下載
         </a>
 
-        {/* Desktop shows Rename & Delete inline; Mobile tucks them into More popover */}
+        {/* Desktop shows Move, Rename & Delete inline; Mobile tucks them into More popover */}
+        <button
+          type="button"
+          onClick={onMove}
+          className="hidden sm:inline-flex h-11 px-4 rounded-xl bg-[#b7c6c2] text-black border-2 border-black shadow-[3px_3px_0px_0px_#000] items-center gap-2 text-xs font-extrabold"
+        >
+          <FolderInput size={15} /> 移動
+        </button>
         <button
           type="button"
           onClick={onRename}
@@ -1627,6 +2356,16 @@ function Viewer({
           </button>
           {moreOpen && (
             <div className="absolute right-0 bottom-14 w-36 rounded-xl border-2 border-black bg-white text-black shadow-[4px_4px_0px_0px_#000] overflow-hidden z-20">
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreOpen(false);
+                  onMove();
+                }}
+                className="w-full px-3.5 py-2.5 text-left text-xs font-extrabold flex items-center gap-2 hover:bg-[#ffe17c]/50 border-b border-black/15"
+              >
+                <FolderInput size={14} /> 移動至…
+              </button>
               <button
                 type="button"
                 onClick={() => {
