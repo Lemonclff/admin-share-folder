@@ -53,6 +53,10 @@ import {
   Clock,
   Globe,
   SkipForward,
+  Star,
+  Archive,
+  PictureInPicture2,
+  ExternalLink,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { PageContainer, PageHeader, EmptyState } from "@/components/ui/layout-components";
@@ -106,6 +110,63 @@ interface FolderChoice {
 }
 
 const WATCH_META_KEY = "share-vid-meta-v1";
+const FAV_META_KEY = "share-favs-v1";
+
+interface FavItem {
+  path: string;
+  name: string;
+  kind: Kind;
+  ext: string;
+  size: number;
+  mtime: number;
+  pinnedAt: number;
+}
+
+function loadFavMap(): Record<string, FavItem> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = localStorage.getItem(FAV_META_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, FavItem>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveFavMap(map: Record<string, FavItem>) {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(FAV_META_KEY, JSON.stringify(map));
+  } catch {
+    /* ignore */
+  }
+}
+
+function migratePathInStorage(oldPath: string, newPath: string, newName: string) {
+  if (typeof window === "undefined") return;
+  try {
+    const wMap = loadWatchMap();
+    if (wMap[oldPath]) {
+      const oldPos = localStorage.getItem(`share-vid-pos:${oldPath}`);
+      if (oldPos) {
+        localStorage.setItem(`share-vid-pos:${newPath}`, oldPos);
+        localStorage.removeItem(`share-vid-pos:${oldPath}`);
+      }
+      wMap[newPath] = { ...wMap[oldPath], path: newPath, name: newName };
+      delete wMap[oldPath];
+      localStorage.setItem(WATCH_META_KEY, JSON.stringify(wMap));
+    }
+    const fMap = loadFavMap();
+    if (fMap[oldPath]) {
+      fMap[newPath] = { ...fMap[oldPath], path: newPath, name: newName };
+      delete fMap[oldPath];
+      saveFavMap(fMap);
+    }
+  } catch {
+    /* ignore */
+  }
+}
 
 function loadWatchMap(): Record<string, WatchMeta> {
   if (typeof window === "undefined") return {};
@@ -171,18 +232,20 @@ interface UploadItem {
   name: string;
   size: number;
   progress: number; // 0..1
+  speedBps?: number;
+  etaSec?: number;
   status: "queued" | "uploading" | "done" | "error";
   error?: string;
 }
 
-type Filter = "all" | "image" | "video" | "other";
+type Filter = "all" | "fav" | "image" | "video" | "other";
 type Sort = "name" | "date" | "size";
 
 const fileUrl = (p: string, download = false) =>
   `/api/share/file?path=${encodeURIComponent(p)}${download ? "&download=1" : ""}`;
 
-const thumbUrl = (p: string) =>
-  `/api/share/thumb?path=${encodeURIComponent(p)}`;
+const thumbUrl = (p: string, mtime?: number) =>
+  `/api/share/thumb?path=${encodeURIComponent(p)}${mtime ? `&v=${Math.floor(mtime)}` : ""}`;
 
 const playlistUrl = (p: string) =>
   `/api/share/playlist?path=${encodeURIComponent(p)}`;
@@ -245,7 +308,7 @@ function fmtDate(ms: number): string {
 }
 
 function isMedia(k: Kind) {
-  return k === "image" || k === "video" || k === "audio" || k === "text";
+  return k === "image" || k === "video" || k === "audio" || k === "text" || k === "pdf";
 }
 
 /** Mount children only once scrolled near viewport (keeps big grids light). */
@@ -295,6 +358,9 @@ function KindIcon({ kind, size = 28 }: { kind: Kind; size?: number }) {
 
 function Thumb({ e, compact, progress }: { e: Entry; compact?: boolean; progress?: number }) {
   const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [e.path, e.mtime]);
   const icon = (
     <div
       className={cn(
@@ -313,7 +379,7 @@ function Thumb({ e, compact, progress }: { e: Entry; compact?: boolean; progress
           v ? (
             // eslint-disable-next-line @next/next/no-img-element
             <img
-              src={thumbUrl(e.path)}
+              src={thumbUrl(e.path, e.mtime)}
               alt={e.name}
               loading="lazy"
               decoding="async"
@@ -334,7 +400,7 @@ function Thumb({ e, compact, progress }: { e: Entry; compact?: boolean; progress
             {v && !failed && (
               // eslint-disable-next-line @next/next/no-img-element
               <img
-                src={thumbUrl(e.path)}
+                src={thumbUrl(e.path, e.mtime)}
                 alt={e.name}
                 loading="lazy"
                 decoding="async"
@@ -353,7 +419,7 @@ function Thumb({ e, compact, progress }: { e: Entry; compact?: boolean; progress
               </span>
             </span>
             {!compact && e.ext && (
-              <span className="absolute top-1.5 right-1.5 rounded-md border border-black bg-[#171e19]/90 text-[#ffe17c] px-1.5 py-0.5 text-[9px] font-mono font-extrabold uppercase">
+              <span className="absolute bottom-2 left-1.5 rounded-md border border-black bg-[#171e19]/90 text-[#ffe17c] px-1.5 py-0.5 text-[9px] font-mono font-extrabold uppercase">
                 {e.ext}
               </span>
             )}
@@ -398,6 +464,9 @@ export default function SharePage() {
   const [viewerIdx, setViewerIdx] = useState<number | null>(null);
   const [directViewerEntry, setDirectViewerEntry] = useState<Entry | null>(null);
   const [watchMap, setWatchMap] = useState<Record<string, WatchMeta>>({});
+  const [favMap, setFavMap] = useState<Record<string, FavItem>>({});
+  const [cardMenuPath, setCardMenuPath] = useState<string | null>(null);
+  const [zipping, setZipping] = useState(false);
   const [uploads, setUploads] = useState<UploadItem[]>([]);
   const [dragOver, setDragOver] = useState(false);
 
@@ -414,11 +483,45 @@ export default function SharePage() {
 
   const refreshWatchMap = useCallback(() => {
     setWatchMap(loadWatchMap());
+    setFavMap(loadFavMap());
   }, []);
+
+  const toggleFav = useCallback(
+    (e: Entry) => {
+      setFavMap((prev) => {
+        const next = { ...prev };
+        if (next[e.path]) {
+          delete next[e.path];
+          toast.info(`已取消收藏「${e.name}」`);
+        } else {
+          next[e.path] = {
+            path: e.path,
+            name: e.name,
+            kind: e.kind,
+            ext: e.ext,
+            size: e.size,
+            mtime: e.mtime,
+            pinnedAt: Date.now(),
+          };
+          toast.success(`已收藏「${e.name}」⭐`);
+        }
+        saveFavMap(next);
+        return next;
+      });
+    },
+    [toast]
+  );
 
   useEffect(() => {
     refreshWatchMap();
   }, [refreshWatchMap]);
+
+  useEffect(() => {
+    if (!cardMenuPath) return;
+    const close = () => setCardMenuPath(null);
+    window.addEventListener("click", close);
+    return () => window.removeEventListener("click", close);
+  }, [cardMenuPath]);
 
   const fileInput = useRef<HTMLInputElement>(null);
   const cameraInput = useRef<HTMLInputElement>(null);
@@ -531,6 +634,7 @@ export default function SharePage() {
     const isServerSearch = Boolean(activeData.searchMode);
     let list = activeData.entries.filter((e) => {
       if (!isServerSearch && q && !e.name.toLowerCase().includes(q)) return false;
+      if (filter === "fav") return Boolean(favMap[e.path]);
       if (e.kind === "folder") return filter === "all";
       if (filter === "image") return e.kind === "image";
       if (filter === "video") return e.kind === "video";
@@ -546,7 +650,12 @@ export default function SharePage() {
       return (a.mtime - b.mtime) * dirMul;
     });
     return list;
-  }, [activeData, filter, sort, sortDir, query]);
+  }, [activeData, filter, sort, sortDir, query, favMap]);
+
+  const pinnedFavs = useMemo(
+    () => Object.values(favMap).sort((a, b) => b.pinnedAt - a.pinnedAt).slice(0, 12),
+    [favMap]
+  );
 
   const mediaList = useMemo(() => visible.filter((e) => isMedia(e.kind)), [visible]);
 
@@ -580,10 +689,10 @@ export default function SharePage() {
     return segs.map((s, i) => ({ label: s, path: segs.slice(0, i + 1).join("/") }));
   }, [path]);
 
-  /* ---- upload (auto-switches to 45MB chunked upload for >45MB files to bypass Cloudflare 100MB limit) ---- */
+  /* ---- upload (auto-switches to 45MB chunked upload + real-time Speed/ETA + accurate counts) ---- */
   const uploadOne = useCallback(
     (file: File, dir: string, item: UploadItem) =>
-      new Promise<void>(async (resolve) => {
+      new Promise<boolean>(async (resolve) => {
         const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE_BYTES));
         const chunkUploadId =
           totalChunks > 1
@@ -591,6 +700,7 @@ export default function SharePage() {
             : null;
         let aborted = false;
         let activeXhr: XMLHttpRequest | null = null;
+        const startedAt = Date.now();
 
         xhrs.current.set(item.id, {
           abort: () => {
@@ -610,11 +720,18 @@ export default function SharePage() {
           setUploads((u) =>
             u.map((x) =>
               x.id === item.id
-                ? { ...x, status, error, progress: status === "done" ? 1 : x.progress }
+                ? {
+                    ...x,
+                    status,
+                    error,
+                    progress: status === "done" ? 1 : x.progress,
+                    speedBps: undefined,
+                    etaSec: undefined,
+                  }
                 : x
             )
           );
-          resolve();
+          resolve(status === "done");
         };
 
         const sendSlice = (blob: Blob, chunkIndex: number, offsetBytes: number) =>
@@ -628,10 +745,17 @@ export default function SharePage() {
             xhr.setRequestHeader("Content-Type", "application/octet-stream");
             xhr.upload.onprogress = (ev) => {
               if (!ev.lengthComputable || file.size <= 0) return;
-              const overall = Math.min(1, (offsetBytes + ev.loaded) / file.size);
+              const uploadedBytes = Math.min(file.size, offsetBytes + ev.loaded);
+              const overall = Math.min(1, uploadedBytes / file.size);
+              const elapsedSec = Math.max(0.25, (Date.now() - startedAt) / 1000);
+              const speedBps = uploadedBytes / elapsedSec;
+              const remainBytes = Math.max(0, file.size - uploadedBytes);
+              const etaSec = speedBps > 0 ? Math.ceil(remainBytes / speedBps) : undefined;
               setUploads((u) =>
                 u.map((x) =>
-                  x.id === item.id ? { ...x, status: "uploading", progress: overall } : x
+                  x.id === item.id
+                    ? { ...x, status: "uploading", progress: overall, speedBps, etaSec }
+                    : x
                 )
               );
             };
@@ -681,24 +805,34 @@ export default function SharePage() {
       }));
       setUploads((u) => [...items, ...u].slice(0, 30));
 
-      // 2 parallel uploads
+      let okCount = 0;
+      let failCount = 0;
       const queue = files.map((f, i) => ({ f, item: items[i] }));
       const worker = async () => {
         for (;;) {
           const next = queue.shift();
           if (!next) return;
           if (data && next.f.size > data.maxUploadBytes) {
+            failCount++;
             setUploads((u) =>
               u.map((x) => (x.id === next.item.id ? { ...x, status: "error", error: "File too large" } : x))
             );
             continue;
           }
-          await uploadOne(next.f, dir, next.item);
+          const ok = await uploadOne(next.f, dir, next.item);
+          if (ok) okCount++;
+          else failCount++;
         }
       };
       await Promise.all([worker(), worker()]);
-      toast.success(`Upload finished (${items.length})`);
-      load(dir, true);
+      if (okCount > 0 && failCount === 0) {
+        toast.success(`已成功上傳 ${okCount} 個檔案 ✓`);
+      } else if (okCount > 0 && failCount > 0) {
+        toast.error(`上傳完成：成功 ${okCount} 個，失敗 ${failCount} 個`);
+      } else {
+        toast.error(`上傳失敗或已取消（${failCount} 個）`);
+      }
+      if (okCount > 0) load(dir, true);
     },
     [path, data, uploadOne, load, toast]
   );
@@ -749,11 +883,16 @@ export default function SharePage() {
     if (!renameTarget || !renameValue.trim()) return;
     setBusy(true);
     try {
-      await post({ action: "rename", path: renameTarget.path, name: renameValue });
+      const res = await post({ action: "rename", path: renameTarget.path, name: renameValue });
+      const finalName = String(res.name || renameValue.trim());
+      const parent = renameTarget.path.split("/").slice(0, -1).join("/");
+      const nextPath = parent ? `${parent}/${finalName}` : finalName;
+      migratePathInStorage(renameTarget.path, nextPath, finalName);
+      refreshWatchMap();
       setRenameTarget(null);
       setViewerIdx(null);
       setDirectViewerEntry(null);
-      toast.success("已重新命名");
+      toast.success("已重新命名 ✓");
       load(path, true);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Failed");
@@ -767,7 +906,12 @@ export default function SharePage() {
     setBusy(true);
     try {
       await post({ action: "delete", paths: deleteTargets.map((t) => t.path) });
-      for (const t of deleteTargets) removeWatchProgress(t.path);
+      const nextFav = loadFavMap();
+      for (const t of deleteTargets) {
+        removeWatchProgress(t.path);
+        delete nextFav[t.path];
+      }
+      saveFavMap(nextFav);
       refreshWatchMap();
       toast.success(`已刪除 ${deleteTargets.length} 項`);
       setDeleteTargets(null);
@@ -780,6 +924,37 @@ export default function SharePage() {
       toast.error(e instanceof Error ? e.message : "Failed");
     } finally {
       setBusy(false);
+    }
+  };
+
+  const doBatchZipDownload = async () => {
+    const paths = Array.from(selected);
+    if (!paths.length || zipping) return;
+    setZipping(true);
+    try {
+      const res = await fetch("/api/share/zip", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paths }),
+      });
+      if (!res.ok) {
+        const j = await res.json().catch(() => ({}));
+        throw new Error(j.error || `HTTP ${res.status}`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `share-bundle-${new Date().toISOString().slice(0, 10)}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      toast.success(`已打包下載 ${paths.length} 個項目 (ZIP) ✓`);
+    } catch (e) {
+      toast.error(`打包下載失敗：${e instanceof Error ? e.message : "未知錯誤"}`);
+    } finally {
+      setZipping(false);
     }
   };
 
@@ -813,6 +988,11 @@ export default function SharePage() {
         destDir: moveDest,
       });
       const movedCount = typeof res.moved === "number" ? res.moved : moveTargets.length;
+      for (const t of moveTargets) {
+        const newP = moveDest ? `${moveDest}/${t.name}` : t.name;
+        if (newP !== t.path) migratePathInStorage(t.path, newP, t.name);
+      }
+      refreshWatchMap();
       toast.success(movedCount > 0 ? `已移動 ${movedCount} 個項目` : "項目已在該資料夾內");
       setMoveTargets(null);
       setSelected(new Set());
@@ -1014,6 +1194,66 @@ export default function SharePage() {
           </div>
         </div>
 
+        {/* Pinned Favorites Quick-Jump Strip */}
+        {pinnedFavs.length > 0 && !query.trim() && (
+          <div className="rounded-2xl border-2 border-black bg-[var(--color-surface-secondary)] shadow-[4px_4px_0px_0px_#000] p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="inline-flex items-center gap-1.5 text-xs font-extrabold text-[var(--color-text-primary)]">
+                <Star size={14} className="fill-[#ffe17c] text-black" /> 常用收藏
+                <span className="font-mono text-[10px] px-1.5 py-0.5 rounded border border-black bg-[#ffe17c] text-black">
+                  {pinnedFavs.length}
+                </span>
+              </div>
+              <span className="text-[10px] font-mono text-[var(--color-text-muted)]">點擊快速直達</span>
+            </div>
+            <div className="flex items-center gap-2 overflow-x-auto scrollbar-none pb-0.5">
+              {pinnedFavs.map((f) => {
+                const entryObj: Entry = {
+                  name: f.name,
+                  path: f.path,
+                  kind: f.kind,
+                  ext: f.ext,
+                  size: f.size,
+                  mtime: f.mtime,
+                };
+                return (
+                  <div
+                    key={f.path}
+                    className="shrink-0 inline-flex items-center gap-1 rounded-xl border-2 border-black bg-white text-black shadow-[2px_2px_0px_0px_#000] overflow-hidden"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (f.kind === "folder") {
+                          setPath(f.path);
+                          setQuery("");
+                        } else if (isMedia(f.kind)) {
+                          setViewerIdx(null);
+                          setDirectViewerEntry(entryObj);
+                        } else {
+                          window.open(fileUrl(f.path), "_blank", "noopener");
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-extrabold hover:bg-[#ffe17c]/50 max-w-[190px]"
+                    >
+                      <KindIcon kind={f.kind} size={13} />
+                      <span className="truncate">{f.name}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleFav(entryObj)}
+                      aria-label={`Unstar ${f.name}`}
+                      className="px-1.5 py-1.5 border-l border-black/20 hover:bg-[#ff5f57]"
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* Continue Watching Strip */}
         {recentWatches.length > 0 && !query.trim() && (
           <div className="rounded-2xl border-2 border-black bg-[var(--color-surface-secondary)] shadow-[4px_4px_0px_0px_#000] p-3 space-y-2">
@@ -1163,6 +1403,7 @@ export default function SharePage() {
             {(
               [
                 ["all", "全部"],
+                ["fav", `⭐ 收藏 ${pinnedFavs.length}`],
                 ["image", `圖片 ${counts.image}`],
                 ["video", `影片 ${counts.video}`],
                 ["other", "其他"],
@@ -1223,6 +1464,15 @@ export default function SharePage() {
                 }
               >
                 {selected.size === visible.length ? "取消全選" : "全選"}
+              </button>
+              <button
+                type="button"
+                disabled={selected.size === 0 || zipping}
+                onClick={doBatchZipDownload}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#b7c6c2] text-black border-2 border-black text-xs font-extrabold disabled:opacity-40"
+              >
+                {zipping ? <Loader2 size={13} className="animate-spin" /> : <Archive size={13} />}
+                {zipping ? "打包中…" : "打包 ZIP"}
               </button>
               <button
                 type="button"
@@ -1297,6 +1547,87 @@ export default function SharePage() {
                       )}
                     </div>
                   </button>
+                  {!selectMode && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          toggleFav(e);
+                        }}
+                        title={favMap[e.path] ? "取消收藏" : "加入收藏"}
+                        aria-label={`Star ${e.name}`}
+                        className={cn(
+                          "absolute top-1.5 left-1.5 z-10 w-7 h-7 rounded-lg border-2 border-black flex items-center justify-center transition",
+                          favMap[e.path]
+                            ? "bg-[#ffe17c] text-black"
+                            : "bg-black/65 text-white opacity-85 sm:opacity-0 sm:group-hover:opacity-100"
+                        )}
+                      >
+                        <Star size={13} className={cn(favMap[e.path] && "fill-black")} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          setCardMenuPath((cur) => (cur === e.path ? null : e.path));
+                        }}
+                        title="更多操作"
+                        aria-label={`Actions for ${e.name}`}
+                        className="absolute top-1.5 right-1.5 z-10 w-7 h-7 rounded-lg border-2 border-black bg-white/90 text-black flex items-center justify-center opacity-90 sm:opacity-0 sm:group-hover:opacity-100"
+                      >
+                        <MoreHorizontal size={14} />
+                      </button>
+                      {cardMenuPath === e.path && (
+                        <div
+                          onClick={(ev) => ev.stopPropagation()}
+                          className="absolute top-10 right-1.5 z-20 w-32 rounded-xl border-2 border-black bg-white text-black shadow-[4px_4px_0px_0px_#000] overflow-hidden text-xs font-extrabold"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCardMenuPath(null);
+                              openMoveModal([e]);
+                            }}
+                            className="w-full px-3 py-2 text-left hover:bg-[#ffe17c]/50 flex items-center gap-1.5 border-b border-black/15"
+                          >
+                            <FolderInput size={12} /> 移動
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCardMenuPath(null);
+                              setRenameTarget(e);
+                              setRenameValue(e.name);
+                            }}
+                            className="w-full px-3 py-2 text-left hover:bg-[#ffe17c]/50 flex items-center gap-1.5 border-b border-black/15"
+                          >
+                            <Pencil size={12} /> 改名
+                          </button>
+                          {e.kind !== "folder" && (
+                            <a
+                              href={fileUrl(e.path, true)}
+                              download={e.name}
+                              onClick={() => setCardMenuPath(null)}
+                              className="w-full px-3 py-2 text-left hover:bg-[#ffe17c]/50 flex items-center gap-1.5 border-b border-black/15"
+                            >
+                              <Download size={12} /> 下載
+                            </a>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCardMenuPath(null);
+                              setDeleteTargets([e]);
+                            }}
+                            className="w-full px-3 py-2 text-left text-red-700 hover:bg-red-50 flex items-center gap-1.5"
+                          >
+                            <Trash2 size={12} /> 刪除
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
                   {!selectMode && e.kind === "video" && (
                     <button
                       type="button"
@@ -1366,6 +1697,18 @@ export default function SharePage() {
                     </span>
                   ) : (
                     <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => toggleFav(e)}
+                        className={cn(
+                          "w-9 h-9 rounded-lg border-2 border-black flex items-center justify-center",
+                          favMap[e.path] ? "bg-[#ffe17c] text-black" : "bg-white text-black"
+                        )}
+                        title={favMap[e.path] ? "取消收藏" : "加入收藏"}
+                        aria-label={`Star ${e.name}`}
+                      >
+                        <Star size={14} className={cn(favMap[e.path] && "fill-black")} />
+                      </button>
                       {e.kind === "video" && (
                         <button
                           type="button"
@@ -1510,7 +1853,15 @@ export default function SharePage() {
                     style={{ width: `${Math.max(4, u.progress * 100)}%` }}
                   />
                 </div>
-                <div className="text-[10px] font-mono text-black/60">{fmtSize(u.size)}</div>
+                <div className="text-[10px] font-mono text-black/60 flex items-center justify-between gap-2">
+                  <span>{fmtSize(u.size)}</span>
+                  {u.status === "uploading" && u.speedBps && u.speedBps > 0 && (
+                    <span>
+                      {fmtSize(u.speedBps)}/s
+                      {typeof u.etaSec === "number" ? ` · 剩 ${fmtTime(u.etaSec)}` : ""}
+                    </span>
+                  )}
+                </div>
               </div>
             ))}
           </div>
@@ -1809,7 +2160,42 @@ function Viewer({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      // Do NOT hijack keyboard events while user is typing in Rename / Move / Search inputs!
+      const tag = (document.activeElement?.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+
+      if (e.key === "Escape") {
+        persistVideoProgress(videoRef.current, true);
+        onClose();
+        return;
+      }
+      if (item.kind === "video" && videoRef.current) {
+        const v = videoRef.current;
+        if (e.key === " " || e.code === "Space") {
+          e.preventDefault();
+          if (v.paused) v.play().catch(() => {});
+          else v.pause();
+          return;
+        }
+        if (e.key === "j" || e.key === "J") {
+          skipVideo(-10, true);
+          return;
+        }
+        if (e.key === "l" || e.key === "L") {
+          skipVideo(10, true);
+          return;
+        }
+        if (e.key === "m" || e.key === "M") {
+          v.muted = !v.muted;
+          triggerSeekHud("right", v.muted ? "靜音" : "取消靜音");
+          return;
+        }
+        if (e.key === "f" || e.key === "F") {
+          if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+          else v.requestFullscreen?.().catch(() => {});
+          return;
+        }
+      }
       if (total > 1 && e.key === "ArrowLeft") onPrev();
       if (total > 1 && e.key === "ArrowRight") onNext();
     };
@@ -1820,7 +2206,7 @@ function Viewer({
       document.removeEventListener("keydown", onKey);
       document.body.style.overflow = prev;
     };
-  }, [onClose, onPrev, onNext, total]);
+  }, [onClose, onPrev, onNext, total, item.kind]);
 
   const persistVideoProgress = (v: HTMLVideoElement | null, force = false) => {
     if (!v || item.kind !== "video") return;
@@ -1924,6 +2310,44 @@ function Viewer({
     const next = speeds[(speeds.indexOf(playbackRate) + 1) % speeds.length];
     setPlaybackRate(next);
     if (videoRef.current) videoRef.current.playbackRate = next;
+  };
+
+  const togglePip = async () => {
+    const v = videoRef.current as (HTMLVideoElement & { requestPictureInPicture?: () => Promise<unknown> }) | null;
+    if (!v) return;
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+      } else if (v.requestPictureInPicture) {
+        await v.requestPictureInPicture();
+      }
+    } catch {
+      /* browser unsupported */
+    }
+  };
+
+  const captureVideoFrame = () => {
+    const v = videoRef.current;
+    if (!v || !v.videoWidth || !v.videoHeight) return;
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = v.videoWidth;
+      canvas.height = v.videoHeight;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL("image/png");
+      const a = document.createElement("a");
+      const stem = item.name.replace(/\.[^.]+$/, "");
+      a.href = dataUrl;
+      a.download = `${stem}_${fmtTime(v.currentTime).replace(/:/g, "-")}.png`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      triggerSeekHud("right", "📸 已存截圖");
+    } catch {
+      /* ignore tainted canvas */
+    }
   };
 
   const content = (
@@ -2193,6 +2617,27 @@ function Viewer({
               )}
             </div>
           </div>
+        ) : item.kind === "pdf" ? (
+          <div className="w-full max-w-5xl h-full max-h-full flex flex-col rounded-2xl border-2 border-black bg-white overflow-hidden shadow-[6px_6px_0px_0px_#000]">
+            <div className="shrink-0 flex items-center justify-between gap-2 px-3 py-2 bg-[#1c2620] text-white border-b-2 border-black">
+              <span className="inline-flex items-center gap-1.5 text-xs font-extrabold">
+                <FileText size={14} className="text-[#ffe17c]" /> PDF 線上預覽
+              </span>
+              <a
+                href={fileUrl(item.path)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="h-8 px-2.5 rounded-lg border-2 border-black bg-[#ffe17c] text-black inline-flex items-center gap-1 text-[11px] font-extrabold"
+              >
+                <ExternalLink size={12} /> 新分頁開啟
+              </a>
+            </div>
+            <iframe
+              src={fileUrl(item.path)}
+              title={item.name}
+              className="flex-1 w-full h-full border-0 bg-white"
+            />
+          </div>
         ) : (
           <div className="flex flex-col items-center gap-4 p-6">
             <div className="w-24 h-24 rounded-2xl bg-[#b7c6c2] border-2 border-black flex items-center justify-center">
@@ -2274,6 +2719,22 @@ function Viewer({
               <SkipForward size={13} /> 連播 {autoNext ? "ON" : "OFF"}
             </button>
           )}
+          <button
+            type="button"
+            onClick={captureVideoFrame}
+            className="h-9 px-2.5 rounded-lg bg-white text-black border-2 border-black inline-flex items-center gap-1 text-xs font-extrabold whitespace-nowrap"
+            title="擷取目前影片畫面並下載 PNG"
+          >
+            <Camera size={13} /> 截圖
+          </button>
+          <button
+            type="button"
+            onClick={togglePip}
+            className="hidden sm:inline-flex h-9 px-2.5 rounded-lg bg-white text-black border-2 border-black items-center gap-1 text-xs font-extrabold whitespace-nowrap"
+            title="畫中畫模式 (PiP)"
+          >
+            <PictureInPicture2 size={13} /> PiP
+          </button>
           <button
             type="button"
             onClick={() => handleOpenVlc(false)}

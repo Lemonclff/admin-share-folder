@@ -18,6 +18,28 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const VALID_UPLOAD_ID = /^[a-zA-Z0-9_-]{8,64}$/;
+const STALE_PART_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+/** Best-effort background cleanup of orphaned .chunk-*.part / .upload-*.part older than 24h */
+async function sweepStalePartFiles(dir: string) {
+  try {
+    const names = await fs.promises.readdir(dir);
+    const cutoff = Date.now() - STALE_PART_MAX_AGE_MS;
+    await Promise.all(
+      names
+        .filter((n) => (n.startsWith(".chunk-") || n.startsWith(".upload-")) && n.endsWith(".part"))
+        .map(async (n) => {
+          const full = path.join(dir, n);
+          const s = await fs.promises.stat(full).catch(() => null);
+          if (s && s.isFile() && s.mtimeMs < cutoff) {
+            await fs.promises.rm(full, { force: true }).catch(() => {});
+          }
+        })
+    );
+  } catch {
+    /* ignore */
+  }
+}
 
 /**
  * PUT /api/share/upload?path=<dir>&name=<filename>[&uploadId=<id>&chunkIndex=<i>&totalChunks=<n>]
@@ -36,6 +58,11 @@ export async function PUT(req: NextRequest) {
     });
     const st = await fs.promises.stat(dir);
     if (!st.isDirectory()) throw new ShareError("Target is not a folder");
+
+    const chunkIdxPreview = Number(req.nextUrl.searchParams.get("chunkIndex") || 0);
+    if (chunkIdxPreview === 0) {
+      void sweepStalePartFiles(dir);
+    }
 
     const name = cleanName(req.nextUrl.searchParams.get("name") || "");
     if (name.startsWith(".")) throw new ShareError("Invalid file name");
